@@ -1,0 +1,1518 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local VirtualUser = game:GetService("VirtualUser")
+
+local player = Players.LocalPlayer
+
+-- ==========================================
+-- 1. Remote, Config & World References
+-- ==========================================
+local growWingsFolder = ReplicatedStorage:FindFirstChild("GrowWings")
+local gwRemotes = growWingsFolder and growWingsFolder:FindFirstChild("Remotes")
+local catchRem = gwRemotes and gwRemotes:FindFirstChild("Catch")
+local launchRem = gwRemotes and gwRemotes:FindFirstChild("Launch")
+local currentRem = gwRemotes and gwRemotes:FindFirstChild("Current")
+local upgradeRem = gwRemotes and gwRemotes:FindFirstChild("Upgrade")
+local skyTreeRem = gwRemotes and gwRemotes:FindFirstChild("SkyTree")
+local petActionRem = gwRemotes and gwRemotes:FindFirstChild("PetAction")
+local goNestRem = gwRemotes and gwRemotes:FindFirstChild("GoNest")
+local moltRem = gwRemotes and gwRemotes:FindFirstChild("Molt")
+local sharedConfigMod = growWingsFolder
+	and growWingsFolder:FindFirstChild("Shared")
+	and growWingsFolder.Shared:FindFirstChild("Config")
+local clientPets = Workspace:FindFirstChild("GWClientPets")
+local gwFeathersFolder = Workspace:FindFirstChild("GWFeathers")
+local touchFn = firetouchinterest
+
+local SharedConfig = nil
+local function getSharedConfig()
+	if type(SharedConfig) == "table" and type(SharedConfig.Species) == "table" and next(SharedConfig.Species) ~= nil then
+		return SharedConfig
+	end
+	if not sharedConfigMod then
+		local gw = ReplicatedStorage:FindFirstChild("GrowWings")
+		sharedConfigMod = gw and gw:FindFirstChild("Shared") and gw.Shared:FindFirstChild("Config")
+	end
+	if sharedConfigMod and sharedConfigMod:IsA("ModuleScript") then
+		local ok, mod = pcall(require, sharedConfigMod)
+		if ok and type(mod) == "table" then
+			SharedConfig = mod
+		end
+	end
+	return SharedConfig
+end
+
+local RARITY_TIERS = {
+	"All",
+	"Common",
+	"Uncommon",
+	"Rare",
+	"Epic",
+	"Legendary",
+	"Mythic",
+	"Cosmic",
+	"Secret",
+	"Eternal",
+	"Divine",
+}
+
+local Settings = {
+	AutoFarm = false,
+	SelectedRarities = {},
+	AutoSellRarities = {},
+	FarmRadius = 600,
+	AutoPickupFeathers = false,
+	FeatherRadius = 150,
+	AutoTrainStamina = false,
+	AutoUpgrade = false,
+	AutoGrow = false,
+	AutoEquipBest = false,
+	AutoSell = false,
+	FallbackCurrentPos = Vector3.new(66.47, 5.00, 66.47),
+	CurrentExitRadius = 130,
+	NestCenterPos = Vector3.new(110, 142.22, -330),
+	ReturnPos = Vector3.new(-18.69, 3.20, -29.18),
+	AntiAfk = true,
+}
+
+local function parseNum(raw)
+	if type(raw) == "number" then
+		return (raw == raw and math.abs(raw) < math.huge) and raw or nil
+	end
+	if type(raw) ~= "string" then return nil end
+	local clean = string.gsub(string.upper(raw), "[%$,%s]", "")
+	local numPart, suffix = string.match(clean, "^([%d%.]+)([KMBT]?)$")
+	local n = tonumber(numPart)
+	if not n then return nil end
+	local mult = { K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
+	return n * (mult[suffix] or 1)
+end
+
+local function normalizeRarity(val)
+	if type(val) ~= "string" then return nil end
+	local clean = string.lower((string.gsub(val, "%s+", "")))
+	for _, r in ipairs(RARITY_TIERS) do
+		if r ~= "All" and string.lower(r) == clean then
+			return r
+		end
+	end
+	return nil
+end
+
+local speciesRarityCache = {}
+
+local function extractSpeciesName(pet)
+	if not pet then return nil end
+	local sp = pet:GetAttribute("Species") or pet:GetAttribute("species")
+	if type(sp) == "string" and sp ~= "" then
+		return sp
+	end
+	local tpl = pet:GetAttribute("Template")
+	if type(tpl) == "string" and tpl ~= "" then
+		local leaf = string.match(tpl, "([^/\\]+)$") or tpl
+		if leaf ~= "" then
+			return leaf
+		end
+	end
+	return nil
+end
+
+local function resolveSpeciesRarity(species)
+	if type(species) ~= "string" or species == "" then return nil end
+	if speciesRarityCache[species] then
+		return speciesRarityCache[species]
+	end
+
+	local cfg = getSharedConfig()
+	if type(cfg) == "table" and type(cfg.Species) == "table" then
+		local entry = cfg.Species[species]
+		if type(entry) == "table" then
+			local found = normalizeRarity(entry.Rarity or entry.rarity or entry.Tier or entry.tier or entry.T)
+			if found then
+				speciesRarityCache[species] = found
+				return found
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getPetRarity(pet)
+	if not pet then return nil end
+	local direct = pet:GetAttribute("Rarity") or pet:GetAttribute("rarity") or pet:GetAttribute("Tier") or pet:GetAttribute("T")
+	local normDirect = normalizeRarity(direct)
+	if normDirect then return normDirect end
+
+	local species = extractSpeciesName(pet)
+	return resolveSpeciesRarity(species)
+end
+
+local function getRemoteByName(name)
+	if not gwRemotes then
+		local gw = ReplicatedStorage:FindFirstChild("GrowWings")
+		gwRemotes = gw and gw:FindFirstChild("Remotes")
+	end
+	if gwRemotes then
+		local direct = gwRemotes:FindFirstChild(name)
+		if direct then return direct end
+	end
+	for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+		if d.Name == name and (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) then
+			return d
+		end
+	end
+	return nil
+end
+
+local function getHrp()
+	local char = player.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid()
+	local char = player.Character
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getFlightMovers()
+	local char = player.Character
+	if not char then return nil, nil end
+	local lv = char:FindFirstChild("GWFlightVelocity", true)
+	local align = char:FindFirstChild("GWFlightAlign", true)
+	return lv, align
+end
+
+local function syncFlightVelocity(enabled, vel)
+	local lv, align = getFlightMovers()
+	if lv and lv:IsA("LinearVelocity") then
+		lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+		lv.Enabled = (enabled == true)
+		lv.VectorVelocity = vel or Vector3.zero
+	end
+	if align and align:IsA("AlignOrientation") then
+		align.Enabled = not (enabled == true)
+	end
+end
+
+local function engageFlight()
+	local hrp = getHrp()
+	local hum = getHumanoid()
+	if not hrp or not hum then return false end
+
+	if tostring(player:GetAttribute("FlightState")) == "Grounded" then
+		hum.Jump = true
+		pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Jumping)
+		task.wait(0.2)
+	end
+
+	if tostring(player:GetAttribute("FlightState")) ~= "Flying" then
+		local lRem = launchRem or getRemoteByName("Launch")
+		if lRem and lRem:IsA("RemoteEvent") then
+			launchRem = lRem
+			pcall(lRem.FireServer, lRem)
+		end
+
+		for _ = 1, 12 do
+			if tostring(player:GetAttribute("FlightState")) ~= "Grounded" then
+				break
+			end
+			task.wait(0.05)
+		end
+	end
+
+	syncFlightVelocity(true, Vector3.zero)
+	hum = getHumanoid()
+	if hum and hum.Parent then
+		pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Flying)
+	end
+	return true
+end
+
+local function holdPositionAt(cf)
+	local hrp = getHrp()
+	if hrp and hrp.Parent then
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = cf
+	end
+	syncFlightVelocity(true, Vector3.zero)
+end
+
+local function disengageFlight(targetCFrame)
+	syncFlightVelocity(false, Vector3.zero)
+
+	local hrp = getHrp()
+	if hrp and hrp.Parent then
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		if typeof(targetCFrame) == "CFrame" then
+			hrp.CFrame = targetCFrame
+		end
+	end
+
+	local hum = getHumanoid()
+	if hum and hum.Parent and hum:GetState() == Enum.HumanoidStateType.Flying then
+		pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Freefall)
+	end
+end
+
+local function returnToCenter()
+	if typeof(Settings.ReturnPos) == "Vector3" then
+		disengageFlight(CFrame.new(Settings.ReturnPos))
+	else
+		disengageFlight()
+	end
+end
+
+local function getPetPos(inst)
+	if not inst or not inst.Parent then return nil end
+	if inst:IsA("BasePart") then return inst.Position end
+	if inst:IsA("Model") and inst.PrimaryPart then return inst.PrimaryPart.Position end
+	local part = inst:FindFirstChildWhichIsA("BasePart", true)
+	return part and part.Position or nil
+end
+
+local function getFeatherPosAndPart(inst)
+	if not inst or not inst.Parent then return nil, nil end
+	if inst:IsA("BasePart") then return inst.Position, inst end
+	if inst:IsA("Model") then
+		local root = inst:FindFirstChild("Root")
+		if root and root:IsA("BasePart") then
+			return root.Position, root
+		end
+		local p = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+		if p then return p.Position, p end
+	end
+	local p = inst:FindFirstChildWhichIsA("BasePart", true)
+	return p and p.Position or nil, p
+end
+
+-- ==========================================
+-- 2. Live Stamina Height Scanner (Wired to Auto Farm)
+-- ==========================================
+local peakSeenStamina = 0
+
+local function getCurrentStaminaValue()
+	local best = 0
+	for _, key in ipairs({ "Stamina", "StaminaStat", "MaxStamina" }) do
+		local val = parseNum(player:GetAttribute(key))
+		if val and val > best then
+			best = val
+		end
+	end
+
+	local ls = player:FindFirstChild("leaderstats")
+	if ls then
+		for _, statObj in ipairs(ls:GetChildren()) do
+			if string.find(string.lower(statObj.Name), "stam") and statObj:IsA("ValueBase") then
+				local val = parseNum(statObj.Value)
+				if val and val > best then
+					best = val
+				end
+			end
+		end
+	end
+
+	if best > peakSeenStamina then
+		peakSeenStamina = best
+	end
+	return best > 0 and best or peakSeenStamina
+end
+
+local function getClimbCostPerStud()
+	local cfg = getSharedConfig()
+	local stamCfg = type(cfg) == "table" and cfg.Stamina
+	local cost = type(stamCfg) == "table" and tonumber(stamCfg.ClimbCostPerStud)
+	if cost and cost > 0 then
+		return cost
+	end
+	return 5 / 3
+end
+
+local function getFlightCeilingY()
+	local cfg = getSharedConfig()
+	local flyCfg = type(cfg) == "table" and cfg.Flight
+	local ceilVal = type(flyCfg) == "table" and tonumber(flyCfg.CeilingY)
+	if ceilVal and ceilVal > 0 then
+		return ceilVal
+	end
+	return 8100
+end
+
+local function getLiveStaminaReachY()
+	local stam = getCurrentStaminaValue()
+	local baseY = tonumber(Settings.ReturnPos and Settings.ReturnPos.Y) or 3.2
+	local costPerStud = getClimbCostPerStud()
+	local ceilingY = getFlightCeilingY()
+	local fullDrainY = baseY + (stam / costPerStud)
+	return math.min(fullDrainY, ceilingY)
+end
+
+-- ==========================================
+-- 3. Auto Train Stamina (Original Current Wind Ride + Re-entry)
+-- ==========================================
+local AutoTrain = {
+	Enabled = false,
+	Placed = false,
+	Busy = false,
+	LoopThread = nil,
+}
+
+local function findCurrentPos()
+	local world = Workspace:FindFirstChild("GrowWingsWorld")
+	local tc = world
+		and world:FindFirstChild("MainIsland")
+		and world.MainIsland:FindFirstChild("TrainingCurrent")
+
+	if tc then
+		local g1 = tc:FindFirstChild("Gate1")
+		if g1 then
+			local bar = g1:FindFirstChild("Bar")
+			if bar and bar:IsA("BasePart") then
+				return Vector3.new(bar.Position.X, 5.00, bar.Position.Z)
+			end
+			local p = g1.PrimaryPart or g1:FindFirstChildWhichIsA("BasePart", true)
+			if p then
+				return Vector3.new(p.Position.X, 5.00, p.Position.Z)
+			end
+		end
+		local anyPart = tc:FindFirstChildWhichIsA("BasePart", true)
+		if anyPart then
+			return Vector3.new(anyPart.Position.X, 5.00, anyPart.Position.Z)
+		end
+	end
+
+	return Settings.FallbackCurrentPos
+end
+
+local function releaseStaminaCurrent()
+	AutoTrain.Placed = false
+	AutoTrain.Busy = false
+	local lv, align = getFlightMovers()
+	if lv and lv:IsA("LinearVelocity") then
+		lv.VectorVelocity = Vector3.zero
+		lv.Enabled = false
+	end
+	if align and align:IsA("AlignOrientation") then
+		align.Enabled = true
+	end
+	local hum = getHumanoid()
+	if hum and hum.Parent and hum:GetState() == Enum.HumanoidStateType.Flying then
+		pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Freefall)
+	end
+end
+
+local function enterStaminaCurrentOnce()
+	if not AutoTrain.Enabled or AutoTrain.Busy then return end
+	AutoTrain.Busy = true
+
+	local hrp = getHrp()
+	local hum = getHumanoid()
+	if not hrp or not hum then
+		AutoTrain.Busy = false
+		return
+	end
+
+	hum.Jump = true
+	pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Jumping)
+	task.wait(0.2)
+
+	local lRem = launchRem or getRemoteByName("Launch")
+	if AutoTrain.Enabled and lRem and lRem:IsA("RemoteEvent") then
+		launchRem = lRem
+		pcall(lRem.FireServer, lRem)
+		task.wait(0.2)
+	end
+
+	hrp = getHrp()
+	if AutoTrain.Enabled and hrp then
+		local targetPos = findCurrentPos()
+		hrp.CFrame = CFrame.new(targetPos)
+		AutoTrain.Placed = true
+	end
+
+	AutoTrain.Busy = false
+end
+
+local function needsStaminaReentry()
+	if not AutoTrain.Placed then return true end
+	local hrp = getHrp()
+	local hum = getHumanoid()
+	if not hrp or not hum then return true end
+
+	local st = hum:GetState()
+	if st == Enum.HumanoidStateType.Running
+		or st == Enum.HumanoidStateType.Landed
+		or st == Enum.HumanoidStateType.Seated then
+		return true
+	end
+
+	local p = hrp.Position
+	local radius = tonumber(Settings.CurrentExitRadius) or 130
+	return math.abs(p.X) > radius or math.abs(p.Z) > radius or p.Y > 35
+end
+
+local function setAutoTrainStamina(state)
+	local enabled = (state == true)
+	Settings.AutoTrainStamina = enabled
+	AutoTrain.Enabled = enabled
+
+	if not enabled then
+		releaseStaminaCurrent()
+		return
+	end
+
+	if AutoTrain.LoopThread then return end
+	AutoTrain.LoopThread = task.spawn(function()
+		while AutoTrain.Enabled and Settings.AutoTrainStamina do
+			if needsStaminaReentry() then
+				AutoTrain.Placed = false
+				enterStaminaCurrentOnce()
+			end
+
+			local cRem = currentRem or getRemoteByName("Current")
+			if AutoTrain.Enabled and Settings.AutoTrainStamina and cRem and cRem:IsA("RemoteEvent") then
+				currentRem = cRem
+				pcall(cRem.FireServer, cRem, true)
+			end
+
+			task.wait(0.5)
+		end
+
+		AutoTrain.LoopThread = nil
+		if not Settings.AutoTrainStamina then
+			releaseStaminaCurrent()
+		end
+	end)
+end
+
+-- ==========================================
+-- 4. Auto Upgrade (SkyTree Eligible & Affordable Nodes)
+-- ==========================================
+local failedTreeCooldown = {}
+
+local function getMoneyAmount()
+	local m = parseNum(player:GetAttribute("Money"))
+	if m then return m end
+	local ls = player:FindFirstChild("leaderstats")
+	local stat = ls and (ls:FindFirstChild("Money") or ls:FindFirstChild("Cash") or ls:FindFirstChild("Coins"))
+	if stat and stat:IsA("ValueBase") then
+		return parseNum(stat.Value) or 0
+	end
+	return 0
+end
+
+local function getOwnedTreeSet()
+	local owned = {}
+	local raw = player:GetAttribute("TreeOwned")
+	if type(raw) == "string" and raw ~= "" then
+		for token in string.gmatch(raw, "[^,%s;]+") do
+			owned[token] = true
+		end
+	elseif type(raw) == "table" then
+		for k, v in pairs(raw) do
+			if type(k) == "string" and v then
+				owned[k] = true
+			elseif type(v) == "string" then
+				owned[v] = true
+			end
+		end
+	end
+	return owned
+end
+
+local function hasPrerequisites(nodeEntry, ownedSet)
+	if type(nodeEntry) ~= "table" then return true end
+	local needs = nodeEntry.Needs
+	if type(needs) ~= "table" then return true end
+
+	for k, v in pairs(needs) do
+		if type(v) == "string" and v ~= "" then
+			if not ownedSet[v] then
+				return false
+			end
+		elseif type(k) == "string" and v then
+			if not ownedSet[k] then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+local function evalNodePrice(skyCfg, nodeEntry, ownedSet)
+	if type(skyCfg) == "table" and type(skyCfg.Price) == "function" then
+		local okP, resP = pcall(skyCfg.Price, nodeEntry, ownedSet)
+		if not okP then
+			okP, resP = pcall(skyCfg.Price, skyCfg, nodeEntry, ownedSet)
+		end
+		if okP and tonumber(resP) and tonumber(resP) > 0 then
+			return tonumber(resP)
+		end
+	end
+	return tonumber(nodeEntry and (nodeEntry.Cost or nodeEntry.Price or nodeEntry.BaseCost or nodeEntry.Money))
+end
+
+local function evalNodeBuyable(skyCfg, nodeEntry, ownedSet, money, bestY)
+	if type(skyCfg) == "table" and type(skyCfg.Buyable) == "function" then
+		local okB, resB = pcall(skyCfg.Buyable, nodeEntry, ownedSet, money, bestY)
+		if not okB then
+			okB, resB = pcall(skyCfg.Buyable, skyCfg, nodeEntry, ownedSet)
+		end
+		if okB and type(resB) == "boolean" then
+			return resB
+		end
+	end
+	return hasPrerequisites(nodeEntry, ownedSet)
+end
+
+local function isTreeNodeCoolingDown(nodeId)
+	local exp = failedTreeCooldown[nodeId]
+	if not exp then return false end
+	if os.clock() >= exp then
+		failedTreeCooldown[nodeId] = nil
+		return false
+	end
+	return true
+end
+
+local function collectSkillTreeCandidates()
+	local cfg = getSharedConfig()
+	local skyCfg = type(cfg) == "table" and cfg.SkyTree
+	if type(skyCfg) ~= "table" then return {} end
+
+	local owned = getOwnedTreeSet()
+	local money = getMoneyAmount()
+	local bestY = tonumber(player:GetAttribute("BestY")) or 0
+	local seenIds = {}
+	local candidates = {}
+
+	local function addNodeEntry(fallbackKey, entry)
+		if type(entry) ~= "table" then return end
+		local nodeId = tostring(entry.Id or fallbackKey)
+		if nodeId == "" or owned[nodeId] or seenIds[nodeId] or isTreeNodeCoolingDown(nodeId) then return end
+
+		if not evalNodeBuyable(skyCfg, entry, owned, money, bestY) then return end
+
+		local cost = evalNodePrice(skyCfg, entry, owned)
+		if not cost or cost <= 0 then return end
+
+		seenIds[nodeId] = true
+		table.insert(candidates, {
+			id = nodeId,
+			kind = tostring(entry.Kind or ""),
+			upgradeType = tostring(entry.Upgrade or ""),
+			cost = cost,
+		})
+	end
+
+	if type(skyCfg.Nodes) == "table" then
+		for key, entry in pairs(skyCfg.Nodes) do
+			addNodeEntry(key, entry)
+		end
+	end
+
+	if type(skyCfg.List) == "table" then
+		for key, entry in pairs(skyCfg.List) do
+			addNodeEntry(key, entry)
+		end
+	end
+
+	table.sort(candidates, function(a, b)
+		if a.cost == b.cost then
+			return a.id < b.id
+		end
+		return a.cost < b.cost
+	end)
+	return candidates
+end
+
+local function invokeNodeBuy(sRem, uRem, node)
+	local beforeOwned = tostring(player:GetAttribute("TreeOwned") or "")
+	local beforeMoney = getMoneyAmount()
+
+	local function changedState()
+		return tostring(player:GetAttribute("TreeOwned") or "") ~= beforeOwned
+			or getMoneyAmount() < beforeMoney
+	end
+
+	if sRem and sRem:IsA("RemoteFunction") then
+		local ok, res = pcall(sRem.InvokeServer, sRem, "Buy", node.id)
+		if changedState() or (ok and res == true) then return true end
+
+		ok, res = pcall(sRem.InvokeServer, sRem, node.id)
+		if changedState() or (ok and res == true) then return true end
+	end
+
+	if uRem and uRem:IsA("RemoteFunction") then
+		if node.upgradeType ~= "" then
+			local okU, resU = pcall(uRem.InvokeServer, uRem, node.upgradeType, node.id)
+			if changedState() or (okU and resU == true) then return true end
+		end
+		local okU2, resU2 = pcall(uRem.InvokeServer, uRem, node.id)
+		if changedState() or (okU2 and resU2 == true) then return true end
+	end
+
+	failedTreeCooldown[node.id] = os.clock() + 10
+	return false
+end
+
+local function tryBuyAffordableSkillTreeUpgrades()
+	local money = getMoneyAmount()
+	if money <= 0 then return false end
+
+	local sRem = skyTreeRem or getRemoteByName("SkyTree")
+	local uRem = upgradeRem or getRemoteByName("Upgrade")
+	skyTreeRem = sRem
+	upgradeRem = uRem
+
+	local boughtAny = false
+	local candidates = collectSkillTreeCandidates()
+
+	for _, node in ipairs(candidates) do
+		if not Settings.AutoUpgrade then break end
+		money = getMoneyAmount()
+		if money >= node.cost then
+			if invokeNodeBuy(sRem, uRem, node) then
+				boughtAny = true
+				task.wait(0.25)
+			end
+		end
+	end
+
+	return boughtAny
+end
+
+-- ==========================================
+-- 5. Animals: Auto Equip Best (PenBest) & Auto Sell (Sell, Id)
+-- ==========================================
+local equipBestBusy = false
+local lastEquipBestTime = 0
+local equipBestQueued = false
+
+local function getPetStore()
+	if type(getupvalues) == "function" then
+		local gw = growWingsFolder or ReplicatedStorage:FindFirstChild("GrowWings")
+		local pm = gw and gw:FindFirstChild("Client") and gw.Client:FindFirstChild("PetMenus")
+		if pm and pm:IsA("ModuleScript") then
+			local ok, m = pcall(require, pm)
+			if ok and type(m) == "table" and type(m.Init) == "function" then
+				local ups = getupvalues(m.Init)
+				if type(ups) == "table" and type(ups[2]) == "table" then
+					return ups[2]
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function collectSnapshotPets()
+	local store = getPetStore()
+	local snap = store and store.Snapshot
+	local petsTbl = type(snap) == "table" and snap.Pets
+	local out = {}
+	if type(petsTbl) ~= "table" then return out end
+
+	for key, entry in pairs(petsTbl) do
+		if type(entry) == "table" then
+			local id = tostring(entry.Id or key)
+			local species = tostring(entry.S or entry.Species or "")
+			local rarity = normalizeRarity(entry.T or entry.Rarity or entry.Tier)
+				or resolveSpeciesRarity(species)
+			local locked = entry.Favorite == true or entry.Favorited == true or entry.Locked == true
+			local equipped = entry.Equipped == true or entry.InPen == true or entry.Pen == true
+
+			table.insert(out, {
+				id = id,
+				species = species,
+				rarity = rarity,
+				locked = locked,
+				equipped = equipped,
+			})
+		end
+	end
+
+	return out
+end
+
+local function setAutoSellRarities(values)
+	local chosen = {}
+	if type(values) == "table" then
+		if #values > 0 then
+			for _, item in ipairs(values) do
+				local norm = normalizeRarity(tostring(item))
+				if norm then
+					chosen[norm] = true
+				elseif tostring(item) == "All" then
+					table.clear(chosen)
+					break
+				end
+			end
+		else
+			for k, flag in pairs(values) do
+				if flag == true then
+					if tostring(k) == "All" then
+						table.clear(chosen)
+						break
+					end
+					local norm = normalizeRarity(tostring(k))
+					if norm then
+						chosen[norm] = true
+					end
+				end
+			end
+		end
+	elseif type(values) == "string" and values ~= "" and values ~= "All" then
+		local norm = normalizeRarity(values)
+		if norm then
+			chosen[norm] = true
+		end
+	end
+	Settings.AutoSellRarities = chosen
+end
+
+local function triggerEquipBestNow(force)
+	if not Settings.AutoEquipBest then return false end
+	if equipBestBusy then
+		equipBestQueued = true
+		return false
+	end
+
+	local elapsed = os.clock() - lastEquipBestTime
+	if not force and elapsed < 0.6 then
+		if not equipBestQueued then
+			equipBestQueued = true
+			task.delay(0.65 - elapsed, function()
+				equipBestQueued = false
+				if Settings.AutoEquipBest then
+					triggerEquipBestNow(true)
+				end
+			end)
+		end
+		return false
+	end
+
+	equipBestBusy = true
+	lastEquipBestTime = os.clock()
+
+	local pRem = petActionRem or getRemoteByName("PetAction")
+	petActionRem = pRem
+	local ok, res = false, nil
+	if pRem and pRem:IsA("RemoteFunction") then
+		ok, res = pcall(pRem.InvokeServer, pRem, "PenBest")
+	end
+
+	equipBestBusy = false
+
+	if equipBestQueued and Settings.AutoEquipBest then
+		equipBestQueued = false
+		task.defer(function()
+			triggerEquipBestNow(false)
+		end)
+	end
+
+	return ok and res ~= false
+end
+
+local function runAutoSell()
+	local pRem = petActionRem or getRemoteByName("PetAction")
+	petActionRem = pRem
+	if not pRem or not pRem:IsA("RemoteFunction") then return false end
+
+	local sellSet = Settings.AutoSellRarities
+	local hasFilter = type(sellSet) == "table" and next(sellSet) ~= nil
+	if not hasFilter then return false end
+
+	local pets = collectSnapshotPets()
+	local soldAny = false
+
+	for _, pet in ipairs(pets) do
+		if not Settings.AutoSell then break end
+		if not pet.locked and not pet.equipped and pet.id ~= "" and pet.rarity and sellSet[pet.rarity] == true then
+			pcall(pRem.InvokeServer, pRem, "Sell", pet.id)
+			soldAny = true
+			task.wait(0.12)
+		end
+	end
+
+	if soldAny and Settings.AutoEquipBest then
+		task.defer(function()
+			triggerEquipBestNow(false)
+		end)
+	end
+
+	return soldAny
+end
+
+task.spawn(function()
+	local lastPetCount = -1
+	local hookedStore = nil
+	while true do
+		local store = getPetStore()
+		if store and store ~= hookedStore then
+			hookedStore = store
+			if type(store.Changed) == "RBXScriptSignal" then
+				store.Changed:Connect(function()
+					if Settings.AutoEquipBest then
+						task.defer(function()
+							triggerEquipBestNow(false)
+						end)
+					end
+				end)
+			end
+		end
+
+		local snap = store and store.Snapshot
+		local petsTbl = type(snap) == "table" and snap.Pets
+		if type(petsTbl) == "table" then
+			local count = 0
+			for _ in pairs(petsTbl) do
+				count += 1
+			end
+			if lastPetCount ~= -1 and count ~= lastPetCount and Settings.AutoEquipBest then
+				task.defer(function()
+					triggerEquipBestNow(false)
+				end)
+			end
+			lastPetCount = count
+		end
+
+		task.wait(0.5)
+	end
+end)
+
+-- ==========================================
+-- 6. Auto Grow (Next-Stage Feather Cost Check, Nest Travel, Molt & Return)
+-- ==========================================
+local growBusy = false
+local lastGrowAttempt = 0
+
+local function findNestCenterPos()
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if d.Name == "NestCenter" and d:IsA("BasePart") then
+			return d.Position + Vector3.new(0, 3, 0)
+		end
+	end
+	local base = typeof(Settings.NestCenterPos) == "Vector3" and Settings.NestCenterPos or Vector3.new(110, 142.22, -330)
+	return base + Vector3.new(0, 3, 0)
+end
+
+local function extractStageCost(info)
+	if type(info) ~= "table" then return nil end
+	local cost = tonumber(info.Cost or info.Feathers or info.FeatherCost or info.ReqFeathers or info.NeedFeathers)
+	if cost and cost > 0 then
+		return cost
+	end
+	return nil
+end
+
+local function getRequiredFeathersForNextStage(cfg, stage)
+	if type(cfg) ~= "table" or type(cfg.Stage) ~= "function" then
+		return nil
+	end
+	local okNext, nextInfo = pcall(cfg.Stage, stage + 1)
+	if okNext then
+		local nextCost = extractStageCost(nextInfo)
+		if nextCost then
+			return nextCost
+		end
+	end
+	local okCur, curInfo = pcall(cfg.Stage, stage)
+	if okCur then
+		return extractStageCost(curInfo)
+	end
+	return nil
+end
+
+local function canGrowNow()
+	if (os.clock() - lastGrowAttempt) < 8 then
+		return false
+	end
+
+	local cfg = getSharedConfig()
+	if type(cfg) ~= "table" then
+		return false
+	end
+
+	local feathers = tonumber(player:GetAttribute("Feathers")) or 0
+	local growth = tonumber(player:GetAttribute("Growth")) or 0
+	local stage = tonumber(player:GetAttribute("Stage")) or 1
+
+	local reqFeathers = getRequiredFeathersForNextStage(cfg, stage)
+	if not reqFeathers or feathers < reqFeathers then
+		return false
+	end
+
+	if type(cfg.SleepGrowFor) == "function" then
+		local okReq, reqGrowth = pcall(cfg.SleepGrowFor, stage + 1)
+		if not okReq or tonumber(reqGrowth) == nil then
+			okReq, reqGrowth = pcall(cfg.SleepGrowFor, stage)
+		end
+		if okReq and tonumber(reqGrowth) and growth < tonumber(reqGrowth) then
+			return false
+		end
+	end
+
+	return true
+end
+
+local function performAutoGrow()
+	if growBusy or not Settings.AutoGrow then return false end
+	growBusy = true
+	lastGrowAttempt = os.clock()
+
+	local hrp = getHrp()
+	local hum = getHumanoid()
+	if not hrp or not hum then
+		growBusy = false
+		return false
+	end
+
+	local prevStage = tonumber(player:GetAttribute("Stage")) or 0
+	local savedPos = typeof(Settings.ReturnPos) == "Vector3" and Settings.ReturnPos or hrp.Position
+	local nestPos = findNestCenterPos()
+
+	engageFlight()
+	if not Settings.AutoGrow or not getHrp() then
+		growBusy = false
+		return false
+	end
+
+	holdPositionAt(CFrame.new(nestPos))
+	task.wait(0.25)
+
+	local gnRem = goNestRem or getRemoteByName("GoNest")
+	goNestRem = gnRem
+	if gnRem and gnRem:IsA("RemoteEvent") then
+		pcall(gnRem.FireServer, gnRem)
+	end
+	task.wait(0.25)
+
+	local mRem = moltRem or getRemoteByName("Molt")
+	moltRem = mRem
+	if mRem and mRem:IsA("RemoteEvent") then
+		pcall(mRem.FireServer, mRem)
+	end
+
+	local cfg = getSharedConfig()
+	local moltCfg = type(cfg) == "table" and cfg.Molt
+	local cutsceneSec = (type(moltCfg) == "table" and tonumber(moltCfg.CutsceneSeconds)) or 7.8
+	local maxWait = math.clamp(cutsceneSec + 0.5, 4, 12)
+	local deadline = os.clock() + maxWait
+	while os.clock() < deadline do
+		local curStage = tonumber(player:GetAttribute("Stage")) or 0
+		if curStage > prevStage and (os.clock() - (deadline - maxWait)) >= math.min(cutsceneSec, 7.8) then
+			break
+		end
+		task.wait(0.25)
+	end
+
+	if typeof(savedPos) == "Vector3" then
+		disengageFlight(CFrame.new(savedPos))
+	else
+		disengageFlight()
+	end
+
+	growBusy = false
+	return true
+end
+
+-- ==========================================
+-- 7. Auto Farm & Auto Pick Up Feathers (Return to Center After Catch)
+-- ==========================================
+local farmBusy = false
+local featherBusy = false
+local recentCaught = {}
+local failedCatchCooldown = {}
+local recentFeathers = {}
+local hookedPetsFolder = nil
+local petFolderConns = {}
+
+local function disconnectPetFolderHooks()
+	for _, conn in ipairs(petFolderConns) do
+		pcall(function() conn:Disconnect() end)
+	end
+	table.clear(petFolderConns)
+	hookedPetsFolder = nil
+end
+
+local function onPetSpawned(pet)
+	if not pet or not string.match(pet.Name, "^w%d+$") then return end
+	failedCatchCooldown[pet] = nil
+end
+
+local function onPetDespawned(pet)
+	if not pet then return end
+	failedCatchCooldown[pet] = nil
+	if recentCaught[pet] == "PENDING" then
+		recentCaught[pet] = os.clock()
+	end
+end
+
+local function ensurePetHooks()
+	clientPets = clientPets or Workspace:FindFirstChild("GWClientPets")
+	if not clientPets then return false end
+	if hookedPetsFolder == clientPets then return true end
+
+	disconnectPetFolderHooks()
+	hookedPetsFolder = clientPets
+	table.insert(petFolderConns, clientPets.ChildAdded:Connect(onPetSpawned))
+	table.insert(petFolderConns, clientPets.ChildRemoved:Connect(onPetDespawned))
+	return true
+end
+
+local function setSelectedRarities(values)
+	local chosen = {}
+	if type(values) == "table" then
+		if #values > 0 then
+			for _, item in ipairs(values) do
+				local norm = normalizeRarity(tostring(item))
+				if norm then
+					chosen[norm] = true
+				elseif tostring(item) == "All" then
+					table.clear(chosen)
+					break
+				end
+			end
+		else
+			for k, flag in pairs(values) do
+				if flag == true then
+					if tostring(k) == "All" then
+						table.clear(chosen)
+						break
+					end
+					local norm = normalizeRarity(tostring(k))
+					if norm then
+						chosen[norm] = true
+					end
+				end
+			end
+		end
+	elseif type(values) == "string" and values ~= "" and values ~= "All" then
+		local norm = normalizeRarity(values)
+		if norm then
+			chosen[norm] = true
+		end
+	end
+	Settings.SelectedRarities = chosen
+	table.clear(recentCaught)
+	table.clear(failedCatchCooldown)
+end
+
+local function matchesRarityFilter(pet)
+	local chosen = Settings.SelectedRarities
+	if type(chosen) ~= "table" or next(chosen) == nil then
+		return true
+	end
+	local petRarity = getPetRarity(pet)
+	return petRarity ~= nil and chosen[petRarity] == true
+end
+
+local function isWithinStaminaHeightLimit(pos, liveReachY)
+	if not Settings.AutoFarm then
+		return true
+	end
+	if not pos then return false end
+	local limitY = liveReachY or getLiveStaminaReachY()
+	return pos.Y <= limitY
+end
+
+local function isRecentEntry(map, key, cooldownSec)
+	local last = map[key]
+	if not last then return false end
+	if last == "PENDING" then return true end
+	if (os.clock() - last) > cooldownSec then
+		map[key] = nil
+		return false
+	end
+	return true
+end
+
+local function pickClosestReachablePet()
+	ensurePetHooks()
+	clientPets = clientPets or Workspace:FindFirstChild("GWClientPets")
+	if not clientPets then return nil, nil end
+
+	local hrp = getHrp()
+	local origin = typeof(Settings.ReturnPos) == "Vector3" and Settings.ReturnPos or (hrp and hrp.Position or Vector3.new(-18.69, 3.20, -29.18))
+	local maxRadius = tonumber(Settings.FarmRadius) or 600
+	local liveReachY = Settings.AutoFarm and getLiveStaminaReachY() or math.huge
+	local bestPet, bestPos, bestDist = nil, nil, math.huge
+
+	for _, pet in ipairs(clientPets:GetChildren()) do
+		if string.match(pet.Name, "^w%d+$")
+			and not isRecentEntry(recentCaught, pet, 1.5)
+			and not isRecentEntry(failedCatchCooldown, pet, 1.5)
+			and matchesRarityFilter(pet) then
+			local pos = getPetPos(pet)
+			if pos and isWithinStaminaHeightLimit(pos, liveReachY) then
+				local distFromOrigin = (pos - origin).Magnitude
+				local distFromPlayer = hrp and (pos - hrp.Position).Magnitude or distFromOrigin
+				local dist = math.min(distFromOrigin, distFromPlayer)
+				if dist <= maxRadius and dist < bestDist then
+					bestDist, bestPet, bestPos = dist, pet, pos
+				end
+			end
+		end
+	end
+
+	return bestPet, bestPos
+end
+
+local function releaseFlightIfIdle()
+	if Settings.AutoTrainStamina or farmBusy or featherBusy or growBusy then return end
+	disengageFlight()
+end
+
+local function fireCatchRemote(cRem, petName)
+	if not cRem or not petName then return end
+	if cRem:IsA("RemoteEvent") then
+		pcall(cRem.FireServer, cRem, petName)
+	elseif cRem:IsA("RemoteFunction") then
+		task.spawn(function()
+			pcall(cRem.InvokeServer, cRem, petName)
+		end)
+	end
+end
+
+local function waitForPetDespawn(pet, maxSec)
+	local deadline = os.clock() + (maxSec or 0.4)
+	while os.clock() < deadline do
+		if not pet or not pet.Parent then
+			return true
+		end
+		if type(recentCaught[pet]) == "number" then
+			return true
+		end
+		task.wait(0.04)
+	end
+	return not (pet and pet.Parent)
+end
+
+local function catchOnePet(pet, pos)
+	local hrp = getHrp()
+	local hum = getHumanoid()
+	local cRem = catchRem or getRemoteByName("Catch")
+	if not pet or not pos or not hrp or not hum or not cRem then return false end
+	if not isWithinStaminaHeightLimit(pos) then return false end
+	catchRem = cRem
+
+	engageFlight()
+	if not Settings.AutoFarm or not getHrp() then return false end
+
+	local livePos = getPetPos(pet) or pos
+	if not isWithinStaminaHeightLimit(livePos) then
+		returnToCenter()
+		return false
+	end
+
+	local goalCF = CFrame.new(livePos + Vector3.new(0, 2, 0))
+	for _ = 1, 5 do
+		if not Settings.AutoFarm or not pet.Parent then break end
+		local curTarget = getPetPos(pet)
+		if curTarget then
+			goalCF = CFrame.new(curTarget + Vector3.new(0, 2, 0))
+		end
+		holdPositionAt(goalCF)
+		task.wait(0.04)
+	end
+
+	recentCaught[pet] = "PENDING"
+	if pet.Parent and Settings.AutoFarm then
+		local curTarget = getPetPos(pet) or livePos
+		holdPositionAt(CFrame.new(curTarget + Vector3.new(0, 2, 0)))
+		fireCatchRemote(cRem, pet.Name)
+	end
+
+	local caughtOk = waitForPetDespawn(pet, 0.4)
+	if caughtOk then
+		recentCaught[pet] = os.clock()
+		failedCatchCooldown[pet] = nil
+		if Settings.AutoEquipBest then
+			task.delay(0.25, function()
+				triggerEquipBestNow(false)
+			end)
+		end
+	else
+		recentCaught[pet] = nil
+		failedCatchCooldown[pet] = os.clock()
+	end
+
+	-- Always return to center after catching
+	returnToCenter()
+	task.wait(0.12)
+	return caughtOk
+end
+
+local function pickNearestFeather(originPos)
+	gwFeathersFolder = gwFeathersFolder or Workspace:FindFirstChild("GWFeathers")
+	local searchRoot = gwFeathersFolder or Workspace
+	local maxDist = tonumber(Settings.FeatherRadius) or 150
+	local bestInst, bestPos, bestPart, bestDist = nil, nil, nil, math.huge
+
+	for _, d in ipairs(searchRoot:GetDescendants()) do
+		if (d:IsA("Model") or d:IsA("BasePart"))
+			and string.find(string.lower(d.Name), "feather")
+			and not string.find(string.lower(d.Name), "beacon")
+			and not isRecentEntry(recentFeathers, d, 2.5) then
+			local pos, part = getFeatherPosAndPart(d)
+			if pos and part then
+				local dist = (pos - originPos).Magnitude
+				if dist <= maxDist and dist < bestDist then
+					bestDist, bestInst, bestPos, bestPart = dist, d, pos, part
+				end
+			end
+		end
+	end
+
+	return bestInst, bestPos, bestPart
+end
+
+local function pickupOneFeather(featherInst, pos, part)
+	local hrp = getHrp()
+	local hum = getHumanoid()
+	if not featherInst or not pos or not part or not hrp or not hum then return false end
+
+	local savedCFrame = hrp.CFrame
+	engageFlight()
+	if not Settings.AutoPickupFeathers or not getHrp() then return false end
+
+	local livePos, livePart = getFeatherPosAndPart(featherInst)
+	local targetPos = livePos or pos
+	local targetPart = livePart or part
+
+	for step = 1, 5 do
+		if not Settings.AutoPickupFeathers then break end
+		local lp, lPart = getFeatherPosAndPart(featherInst)
+		if lp then
+			targetPos = lp
+		end
+		if lPart then
+			targetPart = lPart
+		end
+		holdPositionAt(CFrame.new(targetPos + Vector3.new(0, 1.5, 0)))
+		if step == 3 then
+			for _, desc in ipairs(featherInst:GetDescendants()) do
+				if desc:IsA("ProximityPrompt") then
+					pcall(fireproximityprompt, desc)
+				end
+			end
+			local curHrp = getHrp()
+			if type(touchFn) == "function" and curHrp and targetPart and targetPart.Parent then
+				pcall(touchFn, curHrp, targetPart, 0)
+				task.wait(0.04)
+				pcall(touchFn, curHrp, targetPart, 1)
+			end
+		end
+		task.wait(0.04)
+	end
+
+	recentFeathers[featherInst] = os.clock()
+	disengageFlight(savedCFrame)
+	task.wait(0.12)
+	return true
+end
+
+task.spawn(function()
+	while true do
+		if Settings.AutoGrow and not growBusy and not farmBusy and not featherBusy and canGrowNow() then
+			performAutoGrow()
+		end
+		if Settings.AutoFarm and not farmBusy and not featherBusy and not growBusy then
+			farmBusy = true
+			local okRun = pcall(function()
+				local pet, pos = pickClosestReachablePet()
+				if pet and pos then
+					catchOnePet(pet, pos)
+				end
+			end)
+			if not okRun then
+				releaseFlightIfIdle()
+			end
+			farmBusy = false
+		end
+		task.wait(0.1)
+	end
+end)
+
+task.spawn(function()
+	while true do
+		if Settings.AutoPickupFeathers and not featherBusy and not farmBusy and not growBusy and not Settings.AutoTrainStamina then
+			local hrp = getHrp()
+			if hrp then
+				local fInst, fPos, fPart = pickNearestFeather(hrp.Position)
+				if fInst and fPos and fPart then
+					featherBusy = true
+					pcall(function()
+						pickupOneFeather(fInst, fPos, fPart)
+					end)
+					featherBusy = false
+				end
+			end
+		end
+		task.wait(0.25)
+	end
+end)
+
+task.spawn(function()
+	while true do
+		if Settings.AutoUpgrade then
+			tryBuyAffordableSkillTreeUpgrades()
+		end
+		task.wait(1.5)
+	end
+end)
+
+task.spawn(function()
+	while true do
+		if Settings.AutoSell then
+			runAutoSell()
+		end
+		task.wait(2.5)
+	end
+end)
+
+player.Idled:Connect(function()
+	if Settings.AntiAfk then
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end
+end)
+
+-- ==========================================
+-- 8. WindUI Interface
+-- ==========================================
+local okWind, WindUI = pcall(function()
+	local src = game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
+	return loadstring(src)()
+end)
+
+if okWind and type(WindUI) == "table" then
+	local Window = WindUI:CreateWindow({
+		Title = "Grow Wings - Farm & Stamina",
+		Icon = "feather",
+		Author = "Arbix Hub",
+		Folder = "GrowWingsHub",
+		Size = UDim2.fromOffset(500, 420),
+		Theme = "Dark",
+	})
+
+	local MainTab = Window:Tab({ Title = "Main", Icon = "crosshair" })
+	local AnimalsTab = Window:Tab({ Title = "Animals", Icon = "paw-print" })
+
+	MainTab:Toggle({
+		Title = "Auto Farm",
+		Default = false,
+		Callback = function(v)
+			Settings.AutoFarm = (v == true)
+			if Settings.AutoFarm then
+				table.clear(recentCaught)
+				table.clear(failedCatchCooldown)
+				ensurePetHooks()
+			else
+				farmBusy = false
+				releaseFlightIfIdle()
+			end
+		end,
+	})
+
+	MainTab:Toggle({
+		Title = "Auto Pick Up Feathers",
+		Default = false,
+		Callback = function(v)
+			Settings.AutoPickupFeathers = (v == true)
+			if Settings.AutoPickupFeathers then
+				table.clear(recentFeathers)
+			else
+				featherBusy = false
+				releaseFlightIfIdle()
+			end
+		end,
+	})
+
+	MainTab:Toggle({
+		Title = "Auto Grow",
+		Default = false,
+		Callback = function(v)
+			Settings.AutoGrow = (v == true)
+			if not Settings.AutoGrow then
+				growBusy = false
+				releaseFlightIfIdle()
+			end
+		end,
+	})
+
+	MainTab:Dropdown({
+		Title = "Rarity Filter (Multiselect)",
+		Values = RARITY_TIERS,
+		Multi = true,
+		Default = {},
+		Callback = function(v)
+			setSelectedRarities(v)
+		end,
+	})
+
+	MainTab:Toggle({
+		Title = "Auto Train Stamina",
+		Default = false,
+		Callback = function(v)
+			setAutoTrainStamina(v)
+		end,
+	})
+
+	MainTab:Toggle({
+		Title = "Auto Upgrade",
+		Default = false,
+		Callback = function(v)
+			Settings.AutoUpgrade = (v == true)
+			if Settings.AutoUpgrade then
+				table.clear(failedTreeCooldown)
+			end
+		end,
+	})
+
+	MainTab:Toggle({
+		Title = "Anti-AFK",
+		Default = true,
+		Callback = function(v)
+			Settings.AntiAfk = (v == true)
+		end,
+	})
+
+	AnimalsTab:Toggle({
+		Title = "Auto Equip Best",
+		Default = false,
+		Callback = function(v)
+			Settings.AutoEquipBest = (v == true)
+			if Settings.AutoEquipBest then
+				task.spawn(function()
+					triggerEquipBestNow(true)
+				end)
+			end
+		end,
+	})
+
+	AnimalsTab:Dropdown({
+		Title = "Auto Sell Rarities (Multiselect)",
+		Values = RARITY_TIERS,
+		Multi = true,
+		Default = {},
+		Callback = function(v)
+			setAutoSellRarities(v)
+		end,
+	})
+
+	AnimalsTab:Toggle({
+		Title = "Auto Sell",
+		Default = false,
+		Callback = function(v)
+			Settings.AutoSell = (v == true)
+			if Settings.AutoSell then
+				task.spawn(runAutoSell)
+			end
+		end,
+	})
+else
+	warn("[GrowWings] Failed to load WindUI:", tostring(WindUI))
+end
