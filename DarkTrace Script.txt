@@ -1,0 +1,1524 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
+
+local player = Players.LocalPlayer
+
+-- ==========================================
+-- 1. DarkTrace Remotes, HerdView, Rarity, Stage & Train
+-- ==========================================
+local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+
+local function findRemote(name)
+	local direct = remotesFolder and remotesFolder:FindFirstChild(name)
+	if direct and (direct:IsA("RemoteEvent") or direct:IsA("RemoteFunction")) then
+		return direct
+	end
+	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+		if (desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction")) and desc.Name == name then
+			return desc
+		end
+	end
+	return nil
+end
+
+local function findRemoteByPattern(pattern)
+	local lowerPattern = string.lower(pattern)
+	if remotesFolder then
+		for _, desc in ipairs(remotesFolder:GetDescendants()) do
+			if (desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction")) and string.find(string.lower(desc.Name), lowerPattern, 1, true) then
+				return desc
+			end
+		end
+	end
+	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+		if (desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction")) and string.find(string.lower(desc.Name), lowerPattern, 1, true) then
+			return desc
+		end
+	end
+	return nil
+end
+
+local function safeFireRemote(rem, ...)
+	if not rem then return false end
+	if rem:IsA("RemoteEvent") then
+		return pcall(function(...) rem:FireServer(...) end, ...)
+	elseif rem:IsA("RemoteFunction") then
+		return pcall(function(...) rem:InvokeServer(...) end, ...)
+	end
+	return false
+end
+
+local function findHerdFolder()
+	local direct = Workspace:FindFirstChild("HerdView")
+	if direct then
+		return direct
+	end
+	for _, desc in ipairs(Workspace:GetDescendants()) do
+		if desc.Name == "HerdView" and (desc:IsA("Folder") or desc:IsA("Model")) then
+			return desc
+		end
+	end
+	return nil
+end
+
+local herdShoot = findRemote("HerdShoot")
+local herdRefused = findRemote("HerdRefused")
+local herdKill = findRemote("HerdKill")
+local shotTargetRemote = findRemote("ShotTarget")
+local frostCaughtRemote = findRemote("FrostFlyerCaught")
+local herdFolder = findHerdFolder()
+
+local shared = ReplicatedStorage:FindFirstChild("Shared")
+local creaturesFolder = shared and shared:FindFirstChild("Creatures")
+local creatureDataFolder = creaturesFolder and creaturesFolder:FindFirstChild("Data")
+local indexMod = creatureDataFolder and creatureDataFolder:FindFirstChild("Index")
+local eggsMod = shared and shared:FindFirstChild("Eggs")
+local hatchEggsMod = shared and shared:FindFirstChild("HatchEggs")
+
+local TIER_RANKS = {
+	common = 1,
+	uncommon = 2,
+	rare = 3,
+	scaled = 3,
+	mystery = 3,
+	event = 3,
+	epic = 4,
+	legendary = 5,
+	mythic = 6,
+	secret = 7,
+	ancient = 8,
+	divine = 9,
+	ethereal = 10,
+	cosmic = 11,
+	eternal = 12,
+}
+
+if eggsMod and eggsMod:IsA("ModuleScript") then
+	local ok, eggs = pcall(require, eggsMod)
+	if ok and type(eggs) == "table" and type(eggs.TierRank) == "table" then
+		for tierName, rankNum in pairs(eggs.TierRank) do
+			if type(tierName) == "string" and tonumber(rankNum) then
+				TIER_RANKS[string.lower(tierName)] = tonumber(rankNum)
+			end
+		end
+	end
+end
+
+local STAGE_BY_CREATURE = {}
+local STAGE_SET = {}
+local AREA_OPTIONS = {
+	"All Stages",
+	"Farm",
+	"Forest",
+	"Savanna",
+	"Jungle",
+	"Desert",
+	"Snow",
+	"Swamp",
+	"Ocean",
+	"Deep Sea",
+	"Dino",
+	"Circus",
+	"Spooky",
+	"Volcano",
+	"Sakura",
+	"Robot City",
+	"Kingdom",
+	"Myth",
+	"Alien Planet",
+	"Space",
+	"Candy",
+	"Subzero",
+	"Event",
+	"Scaled",
+	"Hidden",
+}
+
+if indexMod and indexMod:IsA("ModuleScript") then
+	local ok, idxData = pcall(require, indexMod)
+	if ok and type(idxData) == "table" then
+		for _, entry in pairs(idxData) do
+			if type(entry) == "table" then
+				local cName = tostring(entry.Name or entry.name or "")
+				local stage = entry.stage or entry.Stage
+				if cName ~= "" and type(stage) == "string" and stage ~= "" then
+					STAGE_BY_CREATURE[string.lower(cName)] = stage
+					STAGE_SET[stage] = true
+				end
+			end
+		end
+	end
+end
+
+for stageName in pairs(STAGE_SET) do
+	local exists = false
+	for _, opt in ipairs(AREA_OPTIONS) do
+		if opt == stageName then
+			exists = true
+			break
+		end
+	end
+	if not exists then
+		table.insert(AREA_OPTIONS, stageName)
+	end
+end
+
+local RARITY_PLUS_OPTIONS = {
+	"Common +",
+	"Uncommon +",
+	"Rare +",
+	"Epic +",
+	"Legendary +",
+	"Mythic +",
+	"Secret +",
+	"Ancient +",
+	"Divine +",
+	"Ethereal +",
+	"Cosmic +",
+	"Eternal +",
+}
+
+local SHOOT_POS = Vector3.new(0.1, 4.7, 25.8)
+local SHOOT_ARRIVAL_RADIUS = 12
+
+local DarkTraceState = {
+	AutoFarm = false,
+	AutoTrain = false,
+	AutoPressX2 = true,
+	MinRarity = "Epic +",
+	SelectedAreas = { "All Stages" },
+	Cooldown = 4.70,
+	MinCooldown = 4.65,
+	MaxCooldown = 4.76,
+	CleanStreak = 0,
+	MaxShots = 0, -- 0 = unlimited, or set e.g. 5 to cap shots per session
+	ShotsFired = 0,
+	LastTargetId = nil,
+	SkipUntilById = {},
+	FallbackMaxRange = 300,
+	AllowUnknown = true,
+	PrioritizeHighestRarity = true,
+	ToggleKey = Enum.KeyCode.G,
+	LastShotTime = 0,
+	LastWatchTime = 0,
+	LastTrainTime = 0,
+	LobbyCFrame = nil,
+
+	-- Frost Event tab state
+	FrostBeesFarm = false,
+	FrostDelay = 0.02,
+	FrostRecentHits = {},
+	FrostBusy = false,
+	LastFrostTp = 0,
+	LastFrostScan = 0,
+	LastFrostUiClear = 0,
+	CachedFrostBees = {},
+
+	-- Animal tab state
+	AutoEquipBest = false,
+	EquipDelay = 3.0,
+
+	-- Misc tab state
+	AutoClaimChest = false,
+	AntiAfk = true,
+}
+
+local function normalizeSelectedAreas(selection)
+	local result = {}
+	if type(selection) == "string" then
+		if selection ~= "" then
+			table.insert(result, selection)
+		end
+	elseif type(selection) == "table" then
+		for k, v in pairs(selection) do
+			if type(k) == "number" and type(v) == "string" and v ~= "" then
+				table.insert(result, v)
+			elseif type(k) == "string" and k ~= "" and v == true then
+				table.insert(result, k)
+			end
+		end
+	end
+	if #result == 0 then
+		return { "All Stages" }
+	end
+	return result
+end
+
+local autoFarmToggleElement = nil
+local autoTrainToggleElement = nil
+local frostBeesToggleElement = nil
+local syncAutoFarmUI = nil
+local syncAutoTrainUI = nil
+local syncFrostBeesUI = nil
+
+local function setElementValue(elem, state)
+	if type(elem) == "table" then
+		if type(elem.Set) == "function" then
+			elem:Set(state)
+		elseif type(elem.SetValue) == "function" then
+			elem:SetValue(state)
+		end
+	end
+end
+
+-- ==========================================
+-- Auto-Shoot Aim, Fire, Camera Lock & Lobby Return
+-- ==========================================
+local lockedCamCFrame = nil
+local postSimLockConn = nil
+local hbLockConn = nil
+local restoreCamConn = nil
+local savedSnipeLock = {
+	active = false,
+	crossVisible = nil,
+	fireVisible = nil,
+	fireActive = nil,
+	camType = nil,
+	camSubject = nil,
+	zoomActive = {},
+}
+
+local function getHrp()
+	local char = player and player.Character
+	return char and char:FindFirstChild("HumanoidRootPart"), char
+end
+
+local function isAtShootingArea()
+	if DarkTraceState.AutoTrain or DarkTraceState.FrostBeesFarm then
+		return false
+	end
+	local hrp = getHrp()
+	if not hrp then
+		return false
+	end
+	return (hrp.Position - SHOOT_POS).Magnitude <= SHOOT_ARRIVAL_RADIUS
+end
+
+local function disconnectCamClamps()
+	if postSimLockConn then
+		postSimLockConn:Disconnect()
+		postSimLockConn = nil
+	end
+	if hbLockConn then
+		hbLockConn:Disconnect()
+		hbLockConn = nil
+	end
+	lockedCamCFrame = nil
+end
+
+local function forceRestoreCamera()
+	disconnectCamClamps()
+	if restoreCamConn then
+		restoreCamConn:Disconnect()
+		restoreCamConn = nil
+	end
+
+	local elapsed = 0
+	restoreCamConn = RunService.RenderStepped:Connect(function(dt)
+		elapsed += dt
+		local cam = Workspace.CurrentCamera
+		local _, char = getHrp()
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if cam then
+			pcall(function()
+				cam.CameraType = savedSnipeLock.camType or Enum.CameraType.Custom
+				if hum then
+					cam.CameraSubject = hum
+				elseif savedSnipeLock.camSubject then
+					cam.CameraSubject = savedSnipeLock.camSubject
+				end
+			end)
+		end
+		if elapsed >= 0.6 then
+			if restoreCamConn then
+				restoreCamConn:Disconnect()
+				restoreCamConn = nil
+			end
+			savedSnipeLock.camType = nil
+			savedSnipeLock.camSubject = nil
+		end
+	end)
+end
+
+local function setSnipeAimAndScreenLocked(locked)
+	local pg = player:FindFirstChildOfClass("PlayerGui")
+	local scopeGui = pg and pg:FindFirstChild("Scope")
+	local ironSights = scopeGui and scopeGui:FindFirstChild("IronSights")
+	local crosshair = ironSights and ironSights:FindFirstChild("Crosshair")
+	local huntGui = pg and pg:FindFirstChild("Hunt")
+	local fireBtn = huntGui and huntGui:FindFirstChild("Fire")
+	local zoomFolder = huntGui and huntGui:FindFirstChild("Zoom")
+	local cam = Workspace.CurrentCamera
+
+	if locked then
+		if restoreCamConn then
+			restoreCamConn:Disconnect()
+			restoreCamConn = nil
+		end
+
+		if not savedSnipeLock.active then
+			savedSnipeLock.active = true
+			savedSnipeLock.crossVisible = (crosshair and crosshair:IsA("GuiObject")) and crosshair.Visible or nil
+			savedSnipeLock.fireVisible = (fireBtn and fireBtn:IsA("GuiObject")) and fireBtn.Visible or nil
+			savedSnipeLock.fireActive = (fireBtn and fireBtn:IsA("GuiObject")) and fireBtn.Active or nil
+			savedSnipeLock.camType = cam and cam.CameraType or Enum.CameraType.Custom
+			savedSnipeLock.camSubject = cam and cam.CameraSubject or nil
+			table.clear(savedSnipeLock.zoomActive)
+
+			if zoomFolder then
+				for _, obj in ipairs(zoomFolder:GetDescendants()) do
+					if obj:IsA("GuiButton") then
+						savedSnipeLock.zoomActive[obj] = obj.Active
+						obj.Active = false
+					end
+				end
+			end
+		end
+
+		if crosshair and crosshair:IsA("GuiObject") then
+			crosshair.Visible = false
+		end
+		if fireBtn and fireBtn:IsA("GuiObject") then
+			fireBtn.Visible = false
+			fireBtn.Active = false
+		end
+
+		if cam and not lockedCamCFrame then
+			lockedCamCFrame = cam.CFrame
+			cam.CameraType = Enum.CameraType.Scriptable
+			cam.CFrame = lockedCamCFrame
+
+			postSimLockConn = RunService.PostSimulation:Connect(function()
+				if DarkTraceState.AutoFarm and isAtShootingArea() and lockedCamCFrame then
+					local c = Workspace.CurrentCamera
+					if c then
+						if c.CameraType ~= Enum.CameraType.Scriptable then
+							c.CameraType = Enum.CameraType.Scriptable
+						end
+						c.CFrame = lockedCamCFrame
+					end
+				end
+			end)
+
+			hbLockConn = RunService.Heartbeat:Connect(function()
+				if DarkTraceState.AutoFarm and isAtShootingArea() and lockedCamCFrame then
+					local c = Workspace.CurrentCamera
+					if c then
+						if c.CameraType ~= Enum.CameraType.Scriptable then
+							c.CameraType = Enum.CameraType.Scriptable
+						end
+						c.CFrame = lockedCamCFrame
+					end
+				end
+			end)
+		end
+	else
+		disconnectCamClamps()
+
+		if savedSnipeLock.active then
+			for btn, prevActive in pairs(savedSnipeLock.zoomActive) do
+				if btn and btn.Parent then
+					pcall(function() btn.Active = prevActive end)
+				end
+			end
+			table.clear(savedSnipeLock.zoomActive)
+
+			if crosshair and crosshair:IsA("GuiObject") and savedSnipeLock.crossVisible ~= nil then
+				pcall(function() crosshair.Visible = savedSnipeLock.crossVisible end)
+			end
+			if fireBtn and fireBtn:IsA("GuiObject") then
+				if savedSnipeLock.fireVisible ~= nil then
+					pcall(function() fireBtn.Visible = savedSnipeLock.fireVisible end)
+				end
+				if savedSnipeLock.fireActive ~= nil then
+					pcall(function() fireBtn.Active = savedSnipeLock.fireActive end)
+				end
+			end
+
+			savedSnipeLock.active = false
+			savedSnipeLock.crossVisible = nil
+			savedSnipeLock.fireVisible = nil
+			savedSnipeLock.fireActive = nil
+		end
+
+		forceRestoreCamera()
+	end
+end
+
+local function returnToLobbyIfSaved()
+	if DarkTraceState.LobbyCFrame then
+		local hrp = getHrp()
+		if hrp then
+			pcall(function() hrp.CFrame = DarkTraceState.LobbyCFrame end)
+		end
+		DarkTraceState.LobbyCFrame = nil
+	end
+end
+
+local function syncShootingAreaState()
+	if DarkTraceState.AutoFarm and isAtShootingArea() then
+		setSnipeAimAndScreenLocked(true)
+	else
+		disconnectCamClamps()
+	end
+end
+
+local function teleportToShootingArea()
+	if DarkTraceState.AutoTrain or DarkTraceState.FrostBeesFarm then
+		return false
+	end
+	local hrp = getHrp()
+	if not hrp then
+		return false
+	end
+	if (hrp.Position - SHOOT_POS).Magnitude > SHOOT_ARRIVAL_RADIUS then
+		hrp.CFrame = CFrame.new(SHOOT_POS)
+	end
+	local arrived = (hrp.Position - SHOOT_POS).Magnitude <= SHOOT_ARRIVAL_RADIUS
+	if arrived and DarkTraceState.AutoFarm then
+		setSnipeAimAndScreenLocked(true)
+	end
+	return arrived
+end
+
+local function setFrostBeesFarmEnabled(newState, fromUI)
+	DarkTraceState.FrostBeesFarm = not not newState
+	if DarkTraceState.FrostBeesFarm then
+		table.clear(DarkTraceState.FrostRecentHits)
+		table.clear(DarkTraceState.CachedFrostBees)
+		DarkTraceState.LastFrostTp = 0
+		DarkTraceState.LastFrostScan = 0
+		if DarkTraceState.AutoFarm then
+			DarkTraceState.AutoFarm = false
+			setSnipeAimAndScreenLocked(false)
+			returnToLobbyIfSaved()
+			if type(syncAutoFarmUI) == "function" then
+				pcall(syncAutoFarmUI, false)
+			end
+		end
+		if DarkTraceState.AutoTrain then
+			DarkTraceState.AutoTrain = false
+			if type(syncAutoTrainUI) == "function" then
+				pcall(syncAutoTrainUI, false)
+			end
+		end
+	end
+	if not fromUI and type(syncFrostBeesUI) == "function" then
+		pcall(syncFrostBeesUI, DarkTraceState.FrostBeesFarm)
+	end
+end
+
+local function setAutoTrainEnabled(newState, fromUI)
+	DarkTraceState.AutoTrain = not not newState
+	if DarkTraceState.AutoTrain then
+		if DarkTraceState.AutoFarm then
+			DarkTraceState.AutoFarm = false
+			setSnipeAimAndScreenLocked(false)
+			returnToLobbyIfSaved()
+			if type(syncAutoFarmUI) == "function" then
+				pcall(syncAutoFarmUI, false)
+			end
+		end
+		if DarkTraceState.FrostBeesFarm then
+			DarkTraceState.FrostBeesFarm = false
+			if type(syncFrostBeesUI) == "function" then
+				pcall(syncFrostBeesUI, false)
+			end
+		end
+	end
+	if not fromUI and type(syncAutoTrainUI) == "function" then
+		pcall(syncAutoTrainUI, DarkTraceState.AutoTrain)
+	end
+end
+
+local function setAutoFarmEnabled(newState, fromUI)
+	local enabled = not not newState
+	DarkTraceState.AutoFarm = enabled
+	if enabled then
+		DarkTraceState.ShotsFired = 0
+		DarkTraceState.CleanStreak = 0
+		DarkTraceState.LastShotTime = 0
+		DarkTraceState.LastWatchTime = 0
+		table.clear(DarkTraceState.SkipUntilById)
+
+		if DarkTraceState.AutoTrain then
+			DarkTraceState.AutoTrain = false
+			if type(syncAutoTrainUI) == "function" then
+				pcall(syncAutoTrainUI, false)
+			end
+		end
+		if DarkTraceState.FrostBeesFarm then
+			DarkTraceState.FrostBeesFarm = false
+			if type(syncFrostBeesUI) == "function" then
+				pcall(syncFrostBeesUI, false)
+			end
+		end
+
+		local hrp = getHrp()
+		if hrp and (hrp.Position - SHOOT_POS).Magnitude > SHOOT_ARRIVAL_RADIUS then
+			DarkTraceState.LobbyCFrame = hrp.CFrame
+		end
+
+		pcall(teleportToShootingArea)
+		syncShootingAreaState()
+	else
+		setSnipeAimAndScreenLocked(false)
+		returnToLobbyIfSaved()
+	end
+	if not fromUI and type(syncAutoFarmUI) == "function" then
+		pcall(syncAutoFarmUI, DarkTraceState.AutoFarm)
+	end
+end
+
+local function getPlayerAfkStation()
+	local stationsFolder = Workspace:FindFirstChild("AfkStations")
+	if not stationsFolder then return nil end
+
+	local uidStr = tostring(player.UserId)
+	local direct = stationsFolder:FindFirstChild(uidStr)
+	if direct then return direct end
+
+	for _, child in ipairs(stationsFolder:GetChildren()) do
+		if tostring(child:GetAttribute("Owner") or "") == uidStr then
+			return child
+		end
+	end
+	return nil
+end
+
+local function getStationZonePosition(station)
+	if not station then return nil end
+	local zone = station:FindFirstChild("Zone")
+	if zone then
+		if zone:IsA("BasePart") then
+			return zone.Position
+		elseif zone:IsA("Model") then
+			local ok, piv = pcall(function() return zone:GetPivot() end)
+			if ok and piv then return piv.Position end
+		end
+		local part = zone:FindFirstChildWhichIsA("BasePart", true)
+		if part then return part.Position end
+	end
+	if station:IsA("Model") then
+		local ok, piv = pcall(function() return station:GetPivot() end)
+		if ok and piv then return piv.Position end
+	end
+	return nil
+end
+
+local function ensureInAfkZone(station)
+	local zonePos = getStationZonePosition(station)
+	if not zonePos then return false end
+
+	local char = player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return false end
+
+	local zoneObj = station:FindFirstChild("Zone")
+	local radius = tonumber(zoneObj and zoneObj:GetAttribute("Radius")) or 5
+	if (hrp.Position - zonePos).Magnitude > math.max(radius - 1, 2) then
+		hrp.CFrame = CFrame.new(zonePos + Vector3.new(0, 2.5, 0))
+	end
+	return true
+end
+
+local cachedTapButton = nil
+local function getTapButton()
+	if cachedTapButton and cachedTapButton.Parent then
+		return cachedTapButton
+	end
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	local afkGui = playerGui and playerGui:FindFirstChild("AfkStation")
+	local tapFrame = afkGui and afkGui:FindFirstChild("Tap")
+	local btn = tapFrame and tapFrame:FindFirstChild("Button")
+	if btn and btn:IsA("GuiButton") then
+		cachedTapButton = btn
+		return btn
+	end
+	if afkGui then
+		for _, desc in ipairs(afkGui:GetDescendants()) do
+			if desc:IsA("GuiButton") and desc.Name == "Button" then
+				cachedTapButton = desc
+				return desc
+			end
+		end
+	end
+	return nil
+end
+
+local function isGuiVisible(guiObj)
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	local cur = guiObj
+	while cur and cur ~= playerGui do
+		if cur:IsA("ScreenGui") and not cur.Enabled then
+			return false
+		end
+		if cur:IsA("GuiObject") and not cur.Visible then
+			return false
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function pressX2Button()
+	local btn = getTapButton()
+	if not btn then return false end
+
+	local firedDirect = false
+
+	if type(firesignal) == "function" then
+		pcall(firesignal, btn.MouseButton1Click)
+		pcall(firesignal, btn.Activated)
+		firedDirect = true
+	end
+
+	if type(getconnections) == "function" then
+		for _, sig in ipairs({ btn.MouseButton1Click, btn.Activated }) do
+			local ok, conns = pcall(getconnections, sig)
+			if ok and type(conns) == "table" then
+				for _, conn in ipairs(conns) do
+					if type(conn.Fire) == "function" then
+						pcall(conn.Fire, conn)
+						firedDirect = true
+					elseif type(conn.Function) == "function" then
+						pcall(conn.Function)
+						firedDirect = true
+					end
+				end
+			end
+		end
+	end
+
+	if not firedDirect and isGuiVisible(btn) then
+		local absPos = btn.AbsolutePosition
+		local absSize = btn.AbsoluteSize
+		local cx = absPos.X + (absSize.X * 0.5)
+		local cy = absPos.Y + (absSize.Y * 0.5)
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, Enum.UserInputType.MouseButton1.Value, true, game, 1)
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, Enum.UserInputType.MouseButton1.Value, false, game, 1)
+		end)
+	end
+
+	return true
+end
+
+local function findStationDummy(station)
+	if not station then return nil end
+
+	for _, name in ipairs({ "Mannequin", "Dummy", "TrainDummy", "TrainingDummy", "Target", "Bot" }) do
+		local found = station:FindFirstChild(name, true)
+		if found then return found end
+	end
+
+	for _, desc in ipairs(station:GetDescendants()) do
+		local n = string.lower(desc.Name)
+		if string.find(n, "mannequin", 1, true) or string.find(n, "dummy", 1, true) or string.find(n, "target", 1, true) then
+			return desc
+		end
+	end
+
+	local zonePos = getStationZonePosition(station)
+	if zonePos then
+		local nearest, bestDist = nil, 45
+		for _, desc in ipairs(Workspace:GetDescendants()) do
+			if desc:IsA("Model") and desc ~= station then
+				local n = string.lower(desc.Name)
+				if string.find(n, "dummy", 1, true) or string.find(n, "mannequin", 1, true) then
+					local okP, piv = pcall(function() return desc:GetPivot() end)
+					if okP and typeof(piv) == "CFrame" then
+						local d = (piv.Position - zonePos).Magnitude
+						if d < bestDist then
+							bestDist = d
+							nearest = desc
+						end
+					end
+				end
+			end
+		end
+		if nearest then return nearest end
+	end
+
+	return nil
+end
+
+local function performAutoTrainStep()
+	local station = getPlayerAfkStation()
+	if not station then return end
+
+	ensureInAfkZone(station)
+
+	if os.clock() - DarkTraceState.LastTrainTime >= 0.25 then
+		DarkTraceState.LastTrainTime = os.clock()
+		shotTargetRemote = shotTargetRemote or findRemote("ShotTarget")
+		if shotTargetRemote and shotTargetRemote:IsA("RemoteEvent") then
+			local dummy = findStationDummy(station)
+			local targetObj = dummy or station:FindFirstChildWhichIsA("BasePart", true) or station
+			local targetPos = nil
+
+			if typeof(targetObj) == "Instance" then
+				if targetObj:IsA("BasePart") then
+					targetPos = targetObj.Position
+				elseif targetObj:IsA("Model") then
+					local okP, piv = pcall(function() return targetObj:GetPivot() end)
+					if okP and typeof(piv) == "CFrame" then
+						targetPos = piv.Position
+					end
+				end
+			end
+
+			pcall(function()
+				shotTargetRemote:FireServer(station, targetObj)
+			end)
+			if targetPos then
+				pcall(function()
+					shotTargetRemote:FireServer(targetObj, targetPos)
+				end)
+			end
+		end
+	end
+end
+
+local function normalizeTierName(label)
+	if typeof(label) ~= "string" then return "" end
+	local cleaned = string.lower(label)
+	cleaned = cleaned:gsub("%+", "")
+	cleaned = cleaned:gsub("^%s*(.-)%s*$", "%1")
+	return cleaned
+end
+
+local function getRankFromValue(val)
+	if val == nil then return nil end
+	if typeof(val) == "number" then return val end
+	if typeof(val) == "string" then
+		local cleaned = normalizeTierName(val)
+		if TIER_RANKS[cleaned] then return TIER_RANKS[cleaned] end
+		for tierKey, rank in pairs(TIER_RANKS) do
+			if string.find(cleaned, tierKey, 1, true) then
+				return rank
+			end
+		end
+	end
+	return nil
+end
+
+local function findTierInTable(tbl, targetName)
+	if type(tbl) ~= "table" then return nil end
+	local direct = tbl[targetName]
+	if type(direct) == "table" then
+		return direct.tier or direct.Tier or direct.Rarity
+	elseif type(direct) == "string" then
+		return direct
+	end
+	for _, entry in pairs(tbl) do
+		if type(entry) == "table" then
+			local entryName = entry.Name or entry.name
+			if entryName and tostring(entryName) == targetName then
+				return entry.tier or entry.Tier or entry.Rarity
+			end
+		end
+	end
+	return nil
+end
+
+local function resolveTargetRarity(model)
+	if not model then return "Unknown", nil end
+	for _, attrKey in ipairs({ "Rarity", "rarity", "Tier", "tier" }) do
+		local attrVal = model:GetAttribute(attrKey)
+		local r = getRankFromValue(attrVal)
+		if r then return tostring(attrVal), r end
+	end
+	if indexMod and indexMod:IsA("ModuleScript") then
+		local ok, idxData = pcall(require, indexMod)
+		if ok and type(idxData) == "table" then
+			local tierVal = findTierInTable(idxData, model.Name)
+			local r = getRankFromValue(tierVal)
+			if r then return tostring(tierVal), r end
+		end
+	end
+	if hatchEggsMod and hatchEggsMod:IsA("ModuleScript") then
+		local ok, hatchData = pcall(require, hatchEggsMod)
+		if ok and type(hatchData) == "table" and type(hatchData.Kinds) == "table" then
+			local tierVal = findTierInTable(hatchData.Kinds, model.Name)
+			local r = getRankFromValue(tierVal)
+			if r then return tostring(tierVal), r end
+		end
+	end
+	return "Unknown", nil
+end
+
+local function resolveTargetStage(model)
+	if not model then return nil end
+	local fromIndex = STAGE_BY_CREATURE[string.lower(model.Name)]
+	if fromIndex then
+		return fromIndex
+	end
+	for _, attrKey in ipairs({ "Stage", "stage", "Area", "area", "Biome", "biome" }) do
+		local attrVal = model:GetAttribute(attrKey)
+		if type(attrVal) == "string" and attrVal ~= "" then
+			return attrVal
+		end
+	end
+	return nil
+end
+
+local function matchesSelectedArea(model)
+	local areas = DarkTraceState.SelectedAreas
+	if type(areas) ~= "table" or #areas == 0 then
+		return true
+	end
+
+	for _, desired in ipairs(areas) do
+		if desired == "All Stages" or desired == "All Areas" then
+			return true
+		end
+	end
+
+	local stageName = resolveTargetStage(model)
+	if not stageName then
+		return true
+	end
+
+	local lowerStage = string.lower(stageName)
+	for _, desired in ipairs(areas) do
+		if string.lower(desired) == lowerStage then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function getOrigin()
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	return root and root.Position or SHOOT_POS
+end
+
+local function getZoneBounds(origin)
+	local wall = Workspace:FindFirstChild("ReachWall")
+	local focus = Workspace:FindFirstChild("RangeFocus")
+	local maxRange = DarkTraceState.FallbackMaxRange
+	local hasExplicitRange = false
+	local maxZ = nil
+	local focusZ = (focus and focus:IsA("BasePart")) and focus.Position.Z or nil
+
+	if wall then
+		local label = wall:FindFirstChild("Label")
+		local maxRangeObj = label and label:FindFirstChild("MaxRange")
+		if maxRangeObj and maxRangeObj:IsA("ValueBase") and tonumber(maxRangeObj.Value) then
+			maxRange = tonumber(maxRangeObj.Value)
+			hasExplicitRange = true
+		elseif wall:GetAttribute("MaxRange") and tonumber(wall:GetAttribute("MaxRange")) then
+			maxRange = tonumber(wall:GetAttribute("MaxRange"))
+			hasExplicitRange = true
+		end
+
+		if wall:IsA("BasePart") then
+			maxZ = wall.Position.Z + (wall.Size.Z * 0.5)
+			if not hasExplicitRange then
+				maxRange = math.max(25, (wall.Position - origin).Magnitude + (wall.Size.Z * 0.5))
+				hasExplicitRange = true
+			end
+		else
+			local wallPart = wall:FindFirstChildWhichIsA("BasePart", true)
+			if wallPart then
+				maxZ = wallPart.Position.Z + (wallPart.Size.Z * 0.5)
+				if not hasExplicitRange then
+					maxRange = math.max(25, (wallPart.Position - origin).Magnitude + (wallPart.Size.Z * 0.5))
+					hasExplicitRange = true
+				end
+			end
+		end
+	end
+
+	return maxRange, maxZ, focusZ, hasExplicitRange
+end
+
+local function getAimPart(model)
+	if not model or not model:IsA("Model") then return nil end
+	return model:FindFirstChild("Hitbox")
+		or model:FindFirstChild("Root")
+		or model.PrimaryPart
+		or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function getHerdId(model)
+	if not model then return nil end
+	local attrId = model:GetAttribute("HerdId") or model:GetAttribute("Id") or model:GetAttribute("Herd")
+	if attrId ~= nil then
+		return tonumber(attrId) or attrId
+	end
+	return tonumber(model.Name) or model.Name
+end
+
+local function pruneExpiredSkips(now)
+	for idKey, expiry in pairs(DarkTraceState.SkipUntilById) do
+		if now >= expiry then
+			DarkTraceState.SkipUntilById[idKey] = nil
+		end
+	end
+end
+
+local function isPosInsideZone(pos, origin, maxRange, maxZ)
+	if not pos then return false end
+	if maxZ ~= nil and pos.Z > maxZ then
+		return false
+	end
+	return (pos - origin).Magnitude <= maxRange
+end
+
+local function findBestTarget(origin, maxRange, maxZ, focusZ)
+	herdFolder = herdFolder or findHerdFolder()
+	if not herdFolder then return nil, nil, math.huge, "Unknown", -1 end
+
+	local now = os.clock()
+	pruneExpiredSkips(now)
+
+	local minRank = getRankFromValue(DarkTraceState.MinRarity) or 1
+	local bestModel, bestId, bestDist, bestTier, bestRank, bestScore = nil, nil, math.huge, "Unknown", -1, -math.huge
+
+	for _, child in ipairs(herdFolder:GetChildren()) do
+		if child:IsA("Model") and matchesSelectedArea(child) then
+			local herdId = getHerdId(child)
+			local skipUntil = herdId and DarkTraceState.SkipUntilById[herdId] or 0
+			if herdId and now >= skipUntil then
+				local part = getAimPart(child)
+				local pos = part and part.Position or (child.PrimaryPart and child.PrimaryPart.Position)
+				if not pos then
+					local okP, piv = pcall(function() return child:GetPivot() end)
+					if okP and typeof(piv) == "CFrame" then
+						pos = piv.Position
+					end
+				end
+
+				if isPosInsideZone(pos, origin, maxRange, maxZ) then
+					local dist = (pos - origin).Magnitude
+					local tierLabel, rank = resolveTargetRarity(child)
+					local passes = false
+					if rank then
+						passes = (rank >= minRank) or DarkTraceState.AllowUnknown
+					elseif DarkTraceState.AllowUnknown then
+						passes = true
+						rank = 0
+					end
+					if passes then
+						local effRank = rank or 0
+						local distPenalty = focusZ and (math.abs(pos.Z - focusZ) * 0.02) or (dist * 0.01)
+						local score = (effRank * 10) - distPenalty
+						local isBetter = false
+						if DarkTraceState.PrioritizeHighestRarity then
+							if score > bestScore or (score == bestScore and dist < bestDist) then
+								isBetter = true
+							end
+						elseif dist < bestDist then
+							isBetter = true
+						end
+						if isBetter then
+							bestScore = score
+							bestDist = dist
+							bestModel = child
+							bestId = herdId
+							bestTier = tierLabel
+							bestRank = effRank
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestModel, bestId, bestDist, bestTier, bestRank
+end
+
+local function runEquipBestAnimals()
+	local rem = findRemote("EquipBest") or findRemoteByPattern("equipbest") or findRemoteByPattern("equippet") or findRemoteByPattern("equipanimal")
+	if rem then
+		safeFireRemote(rem, "Best")
+		safeFireRemote(rem)
+	end
+end
+
+-- ==========================================
+-- 2. Frost Bees Farm (Low-Lag Event Check + Teleport + Fast Shooting + Skip Anim)
+-- ==========================================
+local function clearFrostCatchFxFolders()
+	for _, folderName in ipairs({ "FrostCatchShot", "FrostCatchFx" }) do
+		local folder = Workspace:FindFirstChild(folderName)
+		if folder then
+			for _, obj in ipairs(folder:GetChildren()) do
+				pcall(function()
+					obj:Destroy()
+				end)
+			end
+		end
+	end
+end
+
+local function clearFrostCatchVisuals(forceGuiCheck)
+	clearFrostCatchFxFolders()
+
+	local now = os.clock()
+	if not forceGuiCheck and (now - DarkTraceState.LastFrostUiClear < 1.5) then
+		return
+	end
+	DarkTraceState.LastFrostUiClear = now
+
+	local pg = player:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		for _, gui in ipairs(pg:GetDescendants()) do
+			if gui:IsA("GuiObject") then
+				local n = string.lower(gui.Name)
+				if string.find(n, "frost", 1, true) or string.find(n, "catch", 1, true) or string.find(n, "flyer", 1, true) then
+					if gui:IsA("ScreenGui") then
+						gui.Enabled = false
+					elseif string.find(n, "popup", 1, true) or string.find(n, "banner", 1, true) or string.find(n, "anim", 1, true) then
+						gui.Visible = false
+					end
+				end
+			end
+		end
+	end
+end
+
+frostCaughtRemote = frostCaughtRemote or findRemote("FrostFlyerCaught")
+if frostCaughtRemote and frostCaughtRemote:IsA("RemoteEvent") then
+	frostCaughtRemote.OnClientEvent:Connect(function()
+		if DarkTraceState.FrostBeesFarm then
+			clearFrostCatchVisuals(true)
+		end
+	end)
+end
+
+local function getFrostTargetPartAndPos(obj)
+	if not obj or not obj.Parent then return nil, nil end
+	if obj:IsA("BasePart") then
+		return obj, obj.Position
+	end
+	local hitPart = obj:FindFirstChild("FrostFlyerHit") or obj:FindFirstChildWhichIsA("BasePart", true)
+	if hitPart and hitPart:IsA("BasePart") then
+		return hitPart, hitPart.Position
+	end
+	if obj:IsA("Model") then
+		local okP, piv = pcall(function() return obj:GetPivot() end)
+		if okP and typeof(piv) == "CFrame" then
+			return obj.PrimaryPart, piv.Position
+		end
+	end
+	return nil, nil
+end
+
+local function collectAllFrostBees(forceScan)
+	local now = os.clock()
+	local targets = {}
+	local seen = {}
+
+	local function addTarget(obj)
+		if obj and obj.Parent and not seen[obj] then
+			seen[obj] = true
+			table.insert(targets, obj)
+		end
+	end
+
+	local flyersFolder = Workspace:FindFirstChild("FrostFlyers")
+	if flyersFolder then
+		for _, child in ipairs(flyersFolder:GetChildren()) do
+			if child:IsA("Model") or child:IsA("BasePart") then
+				addTarget(child)
+			end
+		end
+	end
+
+	for _, cached in ipairs(DarkTraceState.CachedFrostBees) do
+		if cached and cached.Parent then
+			addTarget(cached)
+		end
+	end
+
+	if forceScan or (#targets == 0 and (now - DarkTraceState.LastFrostScan >= 2.5)) then
+		DarkTraceState.LastFrostScan = now
+		table.clear(DarkTraceState.CachedFrostBees)
+		for _, d in ipairs(Workspace:GetDescendants()) do
+			if d:IsA("Model") or d:IsA("BasePart") then
+				local n = string.lower(d.Name)
+				if string.find(n, "bee", 1, true) or string.find(n, "frostflyer", 1, true) then
+					addTarget(d)
+					table.insert(DarkTraceState.CachedFrostBees, d)
+				end
+			end
+		end
+	end
+
+	return targets
+end
+
+local function isFrostEventActive()
+	if #collectAllFrostBees(false) > 0 then
+		return true
+	end
+
+	for _, root in ipairs({ Workspace, ReplicatedStorage }) do
+		local activeAttr = root:GetAttribute("FrostEventActive") or root:GetAttribute("FrostActive")
+		if activeAttr == true then
+			return true
+		end
+		local frostEventNode = root:FindFirstChild("FrostEvent", true)
+		if frostEventNode then
+			if frostEventNode:IsA("BoolValue") and frostEventNode.Value == true then
+				return true
+			elseif frostEventNode:GetAttribute("Active") == true or frostEventNode:GetAttribute("Enabled") == true then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function ensureAtFrostFarmSpot()
+	if not DarkTraceState.FrostBeesFarm or not isFrostEventActive() then return end
+	local now = os.clock()
+	if now - DarkTraceState.LastFrostTp < 0.6 then return end
+	DarkTraceState.LastFrostTp = now
+
+	local char = player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if hrp and (hrp.Position - SHOOT_POS).Magnitude > 3.5 then
+		hrp.CFrame = CFrame.new(SHOOT_POS)
+	end
+end
+
+local function runFrostBeesFarmStep()
+	if not DarkTraceState.FrostBeesFarm or DarkTraceState.FrostBusy then return end
+	if not isFrostEventActive() then return end
+
+	DarkTraceState.FrostBusy = true
+	ensureAtFrostFarmSpot()
+	clearFrostCatchVisuals(false)
+
+	shotTargetRemote = shotTargetRemote or findRemote("ShotTarget")
+	if not shotTargetRemote or not shotTargetRemote:IsA("RemoteEvent") then
+		DarkTraceState.FrostBusy = false
+		return
+	end
+
+	local now = os.clock()
+	for token, expiry in pairs(DarkTraceState.FrostRecentHits) do
+		if now >= expiry then
+			DarkTraceState.FrostRecentHits[token] = nil
+		end
+	end
+
+	local targets = collectAllFrostBees(false)
+	for _, obj in ipairs(targets) do
+		if not DarkTraceState.FrostBeesFarm then break end
+		local token = tostring(obj) .. "_" .. tostring(obj:GetDebugId())
+		if not DarkTraceState.FrostRecentHits[token] then
+			local hitPart, hitPos = getFrostTargetPartAndPos(obj)
+			if hitPos then
+				DarkTraceState.FrostRecentHits[token] = now + 0.14
+				local targetArg = hitPart or hitPos
+				pcall(function()
+					shotTargetRemote:FireServer(targetArg, hitPos)
+				end)
+				clearFrostCatchFxFolders()
+				if DarkTraceState.FrostDelay > 0 then
+					task.wait(DarkTraceState.FrostDelay)
+				end
+			end
+		end
+	end
+
+	DarkTraceState.FrostBusy = false
+end
+
+-- ==========================================
+-- 3. HerdKill / HerdRefused Listeners, Keybind, Auto Farm & Loops
+-- ==========================================
+herdKill = herdKill or findRemote("HerdKill")
+if herdKill and herdKill:IsA("RemoteEvent") then
+	herdKill.OnClientEvent:Connect(function()
+		if not DarkTraceState.AutoFarm then return end
+		DarkTraceState.CleanStreak += 1
+		if DarkTraceState.CleanStreak >= 5 then
+			DarkTraceState.CleanStreak = 0
+			DarkTraceState.Cooldown = math.max(DarkTraceState.MinCooldown, DarkTraceState.Cooldown - 0.02)
+		end
+	end)
+end
+
+herdRefused = herdRefused or findRemote("HerdRefused")
+if herdRefused and herdRefused:IsA("RemoteEvent") then
+	herdRefused.OnClientEvent:Connect(function(hid, reason)
+		if not DarkTraceState.AutoFarm then return end
+		local low = string.lower(tostring(reason or ""))
+		if string.find(low, "wait", 1, true) then
+			DarkTraceState.CleanStreak = 0
+			DarkTraceState.Cooldown = math.clamp(DarkTraceState.Cooldown + 0.02, DarkTraceState.MinCooldown, DarkTraceState.MaxCooldown)
+			local targetId = tonumber(hid) or hid or DarkTraceState.LastTargetId
+			if targetId then
+				DarkTraceState.SkipUntilById[targetId] = os.clock() + 1.50
+			end
+		end
+	end)
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == DarkTraceState.ToggleKey then
+		setAutoFarmEnabled(not DarkTraceState.AutoFarm, false)
+	end
+end)
+
+task.spawn(function()
+	while task.wait(0.10) do
+		if DarkTraceState.AutoFarm then
+			if DarkTraceState.MaxShots > 0 and DarkTraceState.ShotsFired >= DarkTraceState.MaxShots then
+				setAutoFarmEnabled(false, false)
+				continue
+			end
+
+			if os.clock() - DarkTraceState.LastWatchTime >= 0.3 then
+				DarkTraceState.LastWatchTime = os.clock()
+				pcall(teleportToShootingArea)
+			end
+
+			syncShootingAreaState()
+			if not isAtShootingArea() then
+				continue
+			end
+
+			herdShoot = herdShoot or findRemote("HerdShoot")
+			if herdShoot and (os.clock() - DarkTraceState.LastShotTime >= DarkTraceState.Cooldown) then
+				local origin = getOrigin()
+				local maxRange, maxZ, focusZ = getZoneBounds(origin)
+				local targetModel, herdId = findBestTarget(origin, maxRange, maxZ, focusZ)
+
+				if targetModel and herdId then
+					local numericId = tonumber(herdId) or herdId
+					local now = os.clock()
+					DarkTraceState.ShotsFired += 1
+					DarkTraceState.LastShotTime = now
+					DarkTraceState.LastTargetId = numericId
+					DarkTraceState.SkipUntilById[numericId] = now + 1.50
+					pcall(function()
+						herdShoot:FireServer(numericId, true)
+					end)
+				end
+			end
+		elseif savedSnipeLock.active or lockedCamCFrame then
+			setSnipeAimAndScreenLocked(false)
+		end
+	end
+end)
+
+task.spawn(function()
+	while task.wait(0.15) do
+		if DarkTraceState.FrostBeesFarm and not DarkTraceState.FrostBusy then
+			pcall(runFrostBeesFarmStep)
+		end
+	end
+end)
+
+task.spawn(function()
+	while task.wait(0.2) do
+		if DarkTraceState.AutoTrain then
+			pcall(performAutoTrainStep)
+			if DarkTraceState.AutoPressX2 then
+				pcall(pressX2Button)
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while task.wait(DarkTraceState.EquipDelay) do
+		if DarkTraceState.AutoEquipBest then
+			pcall(runEquipBestAnimals)
+		end
+	end
+end)
+
+task.spawn(function()
+	while task.wait(1.0) do
+		if DarkTraceState.AutoClaimChest then
+			local chestRemote = findRemote("FreeChestClaim")
+			safeFireRemote(chestRemote)
+		end
+	end
+end)
+
+player.Idled:Connect(function()
+	if DarkTraceState.AntiAfk then
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end
+end)
+
+local function hookFrostFlyers(folder)
+	folder.ChildAdded:Connect(function()
+		if DarkTraceState.FrostBeesFarm and not DarkTraceState.FrostBusy then
+			task.spawn(runFrostBeesFarmStep)
+		end
+	end)
+end
+
+local existingFrost = Workspace:FindFirstChild("FrostFlyers")
+if existingFrost then
+	hookFrostFlyers(existingFrost)
+end
+Workspace.ChildAdded:Connect(function(child)
+	if child.Name == "FrostFlyers" then
+		hookFrostFlyers(child)
+	end
+end)
+
+-- ==========================================
+-- 4. WindUI Setup (Farm, Frost Event, Animal, Misc)
+-- ==========================================
+local okWind, WindUI = pcall(function()
+	local src = game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
+	return loadstring(src)()
+end)
+
+if okWind and type(WindUI) == "table" then
+	local Window = WindUI:CreateWindow({
+		Title = "DarkTrace",
+		Icon = "crosshair",
+		Author = "Snipe For Animals",
+		Folder = "DarkTrace",
+		Size = UDim2.fromOffset(520, 370),
+		Theme = "Dark",
+	})
+
+	-- Tab 1: Farm
+	local FarmTab = Window:Tab({ Title = "Farm", Icon = "swords" })
+
+	autoFarmToggleElement = FarmTab:Toggle({
+		Title = "Auto Farm",
+		Default = false,
+		Callback = function(v)
+			setAutoFarmEnabled(v, true)
+		end,
+	})
+
+	autoTrainToggleElement = FarmTab:Toggle({
+		Title = "Auto Train",
+		Default = false,
+		Callback = function(v)
+			setAutoTrainEnabled(v, true)
+		end,
+	})
+
+	FarmTab:Toggle({
+		Title = "Auto Press X2",
+		Default = true,
+		Callback = function(v)
+			DarkTraceState.AutoPressX2 = v
+		end,
+	})
+
+	FarmTab:Dropdown({
+		Title = "Minimum Herd Rarity",
+		Values = RARITY_PLUS_OPTIONS,
+		Default = DarkTraceState.MinRarity,
+		Callback = function(v)
+			if type(v) == "string" and v ~= "" then
+				DarkTraceState.MinRarity = v
+			end
+		end,
+	})
+
+	FarmTab:Toggle({
+		Title = "Prioritize Higher Rarity Pets",
+		Default = DarkTraceState.PrioritizeHighestRarity,
+		Callback = function(v)
+			DarkTraceState.PrioritizeHighestRarity = not not v
+		end,
+	})
+
+	FarmTab:Dropdown({
+		Title = "Herd Areas",
+		Values = AREA_OPTIONS,
+		Multi = true,
+		Default = DarkTraceState.SelectedAreas,
+		Callback = function(v)
+			DarkTraceState.SelectedAreas = normalizeSelectedAreas(v)
+		end,
+	})
+
+	-- Tab 2: Frost Event (Frost Bees Farm only)
+	local FrostTab = Window:Tab({ Title = "Frost Event", Icon = "snowflake" })
+
+	frostBeesToggleElement = FrostTab:Toggle({
+		Title = "Frost Bees Farm",
+		Default = false,
+		Callback = function(v)
+			setFrostBeesFarmEnabled(v, true)
+			if v and isFrostEventActive() then
+				task.spawn(runFrostBeesFarmStep)
+			end
+		end,
+	})
+
+	-- Tab 3: Animal
+	local AnimalTab = Window:Tab({ Title = "Animal", Icon = "paw-print" })
+
+	AnimalTab:Toggle({
+		Title = "Auto Equip Best",
+		Default = false,
+		Callback = function(v)
+			DarkTraceState.AutoEquipBest = v
+			if v then
+				pcall(runEquipBestAnimals)
+			end
+		end,
+	})
+
+	-- Tab 4: Misc
+	local MiscTab = Window:Tab({ Title = "Misc", Icon = "sliders" })
+
+	MiscTab:Toggle({
+		Title = "Anti-AFK",
+		Default = true,
+		Callback = function(v)
+			DarkTraceState.AntiAfk = v
+		end,
+	})
+
+	MiscTab:Toggle({
+		Title = "Auto Claim Free Chest",
+		Default = false,
+		Callback = function(v)
+			DarkTraceState.AutoClaimChest = v
+		end,
+	})
+
+	MiscTab:Button({
+		Title = "Mute SFX",
+		Callback = function()
+			local sfxRem = findRemote("SetSfxVolume")
+			safeFireRemote(sfxRem, 0)
+		end,
+	})
+
+	syncAutoFarmUI = function(state)
+		setElementValue(autoFarmToggleElement, state)
+	end
+
+	syncAutoTrainUI = function(state)
+		setElementValue(autoTrainToggleElement, state)
+	end
+
+	syncFrostBeesUI = function(state)
+		setElementValue(frostBeesToggleElement, state)
+	end
+else
+	warn("[DarkTrace] Failed to load WindUI:", tostring(WindUI))
+end
