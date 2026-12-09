@@ -1,0 +1,576 @@
+-- AutoFarm (Auto Toss + Auto Perfect + Auto Collect + Auto Presents), Auto Train (Curl.Base + 2X Lift), & Event-Driven Auto Equip Best in WindUI
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local lp = Players.LocalPlayer
+local pg = lp:WaitForChild("PlayerGui")
+
+local Config = {
+	AutoFarm = false,
+	AutoTrain = false,
+	AutoEquipBest = false,
+	TossCooldown = 1.35,
+	PerfectCooldown = 0.40,
+	CollectInterval = 2.0,
+	PresentScanInterval = 0.15,
+	TrainInterval = 0.45,
+	LiftInterval = 0.22,
+	EquipBestDebounce = 0.35,
+	EquipBestFallbackInterval = 4.0,
+	MainLoopInterval = 0.05,
+	TossPauseWindow = 2.20,
+	TargetOffset = 0.015,
+	MinTarget = 0.012,
+	MaxTarget = 0.075,
+	DefaultBandBottom = 0.080,
+}
+
+local tossClient = lp:WaitForChild("PlayerScripts"):WaitForChild("TossClient")
+local TossMod = require(tossClient:WaitForChild("Toss"))
+local MeterMod = require(tossClient:WaitForChild("ThrowMeter"))
+local PresentsMod = tossClient:FindFirstChild("Presents") and require(tossClient.Presents) or nil
+local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+local actRemote = remotes and remotes:FindFirstChild("Act")
+
+local presentsList
+if type(PresentsMod) == "table" and type(PresentsMod.stop) == "function" and type(getupvalues) == "function" then
+	local ok, ups = pcall(getupvalues, PresentsMod.stop)
+	if ok and type(ups) == "table" and type(ups[2]) == "table" then
+		presentsList = ups[2]
+	end
+end
+
+local function fireGuiButton(btn)
+	if not (typeof(btn) == "Instance" and btn:IsA("GuiButton")) then
+		return
+	end
+	local firedAny = false
+	if type(getconnections) == "function" then
+		for _, evName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+			local okEv, sig = pcall(function()
+				return btn[evName]
+			end)
+			if okEv and sig then
+				local okC, conns = pcall(getconnections, sig)
+				if okC and type(conns) == "table" then
+					for _, conn in ipairs(conns) do
+						if conn.Enabled ~= false then
+							if type(conn.Fire) == "function" then
+								pcall(conn.Fire, conn)
+								firedAny = true
+							elseif type(conn.Function) == "function" then
+								pcall(conn.Function)
+								firedAny = true
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	if not firedAny then
+		pcall(function()
+			btn:Activate()
+		end)
+	end
+end
+
+-- Dedicated trigger for TossSide.ActivePets.EquipBest (Activated=1, MouseButton1Down=1)
+local cachedEquipBestBtn
+local lastEquipBest = 0
+local equipBestQueued = false
+
+local function getEquipBestButton()
+	if cachedEquipBestBtn and cachedEquipBestBtn.Parent and cachedEquipBestBtn:IsA("GuiButton") then
+		return cachedEquipBestBtn
+	end
+	local tossSide = pg:FindFirstChild("TossSide")
+	local activePets = tossSide and tossSide:FindFirstChild("ActivePets")
+	local btn = activePets and activePets:FindFirstChild("EquipBest")
+	if btn and btn:IsA("GuiButton") then
+		cachedEquipBestBtn = btn
+		return btn
+	end
+	cachedEquipBestBtn = nil
+	return nil
+end
+
+local function executeEquipBest()
+	equipBestQueued = false
+	if not Config.AutoEquipBest then
+		return
+	end
+	local btn = getEquipBestButton()
+	if not (btn and btn.Active) then
+		return
+	end
+	lastEquipBest = os.clock()
+	if type(firesignal) == "function" then
+		pcall(firesignal, btn.MouseButton1Down)
+		pcall(firesignal, btn.Activated)
+	end
+	fireGuiButton(btn)
+end
+
+local function requestEquipBest(immediate)
+	if not Config.AutoEquipBest then
+		return
+	end
+	if immediate then
+		executeEquipBest()
+		return
+	end
+	if equipBestQueued then
+		return
+	end
+	equipBestQueued = true
+	task.delay(Config.EquipBestDebounce, function()
+		if not equipBestQueued then
+			return
+		end
+		if not Config.AutoEquipBest then
+			equipBestQueued = false
+			return
+		end
+		executeEquipBest()
+	end)
+end
+
+-- Event watchers for getting or selling pets (zero __namecall hooks)
+local petWatchConnections = {}
+
+local function bindPetInventoryWatchers()
+	for _, conn in ipairs(petWatchConnections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(petWatchConnections)
+
+	local tossSide = pg:FindFirstChild("TossSide")
+	local activePets = tossSide and tossSide:FindFirstChild("ActivePets")
+	local petList = activePets and activePets:FindFirstChild("List")
+	if petList then
+		table.insert(petWatchConnections, petList.ChildAdded:Connect(function()
+			requestEquipBest(false)
+		end))
+		table.insert(petWatchConnections, petList.ChildRemoved:Connect(function()
+			requestEquipBest(false)
+		end))
+	end
+
+	local tossMenus = pg:FindFirstChild("TossMenus")
+	local myPetsBody = tossMenus and tossMenus:FindFirstChild("My Pets") and tossMenus["My Pets"]:FindFirstChild("Body")
+	if myPetsBody then
+		table.insert(petWatchConnections, myPetsBody.DescendantAdded:Connect(function(desc)
+			if desc:IsA("TextLabel") and (desc.Name == "Name" or desc.Name == "Info") then
+				requestEquipBest(false)
+			end
+		end))
+		table.insert(petWatchConnections, myPetsBody.DescendantRemoving:Connect(function(desc)
+			if desc:IsA("TextLabel") and (desc.Name == "Name" or desc.Name == "Info") then
+				requestEquipBest(false)
+			end
+		end))
+	end
+
+	table.insert(petWatchConnections, lp.AttributeChanged:Connect(function(attrName)
+		local low = attrName:lower()
+		if low:find("pet") or low:find("hatch") or low:find("equip") then
+			requestEquipBest(false)
+		end
+	end))
+end
+
+bindPetInventoryWatchers()
+
+-- Dedicated MouseButton1Down trigger for CurlHud.Lift.Button (TossClient.Curl:2297)
+local cachedLiftBtn
+local lastLiftPress = 0
+
+local function getLiftButton()
+	if cachedLiftBtn and cachedLiftBtn.Parent and cachedLiftBtn:IsA("GuiButton") then
+		return cachedLiftBtn
+	end
+	local curlHud = pg:FindFirstChild("CurlHud")
+	local liftFrame = curlHud and curlHud:FindFirstChild("Lift")
+	local btn = liftFrame and liftFrame:FindFirstChild("Button")
+	if btn and btn:IsA("GuiButton") then
+		cachedLiftBtn = btn
+		return btn
+	end
+	cachedLiftBtn = nil
+	return nil
+end
+
+local function triggerLiftDown(btn)
+	if not (typeof(btn) == "Instance" and btn:IsA("GuiButton")) then
+		return
+	end
+	local sig = btn.MouseButton1Down
+	local fired = false
+	if type(firesignal) == "function" and sig then
+		if pcall(firesignal, sig) then
+			fired = true
+		end
+	end
+	if type(getconnections) == "function" and sig then
+		local okC, conns = pcall(getconnections, sig)
+		if okC and type(conns) == "table" then
+			for _, conn in ipairs(conns) do
+				if conn.Enabled ~= false then
+					if type(conn.Fire) == "function" then
+						pcall(conn.Fire, conn)
+						fired = true
+					elseif type(conn.Function) == "function" then
+						pcall(conn.Function)
+						fired = true
+					end
+				end
+			end
+		end
+	end
+	if not fired then
+		pcall(function()
+			btn:Activate()
+		end)
+	end
+end
+
+local function pressLiftButton()
+	if not Config.AutoTrain then
+		return
+	end
+	local now = os.clock()
+	if (now - lastLiftPress) < Config.LiftInterval then
+		return
+	end
+	local btn = getLiftButton()
+	if btn and btn.Active then
+		lastLiftPress = now
+		triggerLiftDown(btn)
+	end
+end
+
+local claimedPresents = {}
+local lastSeenTossId = nil
+
+local function claimActivePresents()
+	if type(presentsList) ~= "table" or #presentsList == 0 then
+		return
+	end
+	for idx = #presentsList, 1, -1 do
+		local p = presentsList[idx]
+		if type(p) == "table" and not p.dead and typeof(p.button) == "Instance" and p.button:IsA("GuiButton") then
+			local tossId = (type(p.toss) == "table" and p.toss.id) or "toss"
+			if tossId ~= lastSeenTossId then
+				lastSeenTossId = tossId
+				table.clear(claimedPresents)
+			end
+			local key = tostring(tossId) .. ":" .. tostring(p.i or idx) .. ":" .. tostring(p.born or "")
+			if not claimedPresents[key] then
+				claimedPresents[key] = true
+				fireGuiButton(p.button)
+			end
+		end
+	end
+end
+
+-- Cached owned plot Curl.Base (refreshed at most once every 2s if missing/invalid)
+local cachedCurlBase
+local lastPlotLookup = 0
+local pauseTrainUntil = 0
+local forceTrainSnap = false
+
+local function getOwnedCurlBase(forceRefresh)
+	if not forceRefresh and cachedCurlBase and cachedCurlBase.Parent and cachedCurlBase:IsA("BasePart") then
+		return cachedCurlBase
+	end
+	local now = os.clock()
+	if not forceRefresh and (now - lastPlotLookup) < 2.0 then
+		return nil
+	end
+	lastPlotLookup = now
+
+	local plots = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Plots")
+	if plots then
+		for _, plot in ipairs(plots:GetChildren()) do
+			local owner = plot:GetAttribute("Owner") or plot:GetAttribute("UserId")
+			if tonumber(owner) == lp.UserId then
+				local curl = plot:FindFirstChild("Curl")
+				local base = curl and curl:FindFirstChild("Base")
+				if base and base:IsA("BasePart") then
+					cachedCurlBase = base
+					return base
+				end
+			end
+		end
+	end
+	cachedCurlBase = nil
+	return nil
+end
+
+local function isMeterOpen()
+	if type(MeterMod.isOpen) == "function" then
+		local ok, res = pcall(MeterMod.isOpen)
+		return ok and res == true
+	end
+	local meter = pg:FindFirstChild("TossMeter")
+	return meter ~= nil and meter.Enabled == true
+end
+
+local function isActivelyTossing()
+	return isMeterOpen() or lp:GetAttribute("Tossing") == true
+end
+
+local function stepOffCurlBase(base)
+	local char = lp.Character
+	if not char then
+		return
+	end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+			hum:Move(Vector3.new(0, 0, -1), false)
+		end)
+	end
+	if hrp and hrp:IsA("BasePart") and base and base:IsA("BasePart") then
+		hrp.CFrame = base.CFrame * CFrame.new(0, 3.5, 16)
+	end
+end
+
+local function stepAutoTrain()
+	if not Config.AutoTrain or isActivelyTossing() then
+		return
+	end
+	pressLiftButton()
+
+	if os.clock() < pauseTrainUntil then
+		return
+	end
+	local base = getOwnedCurlBase(forceTrainSnap)
+	if not base then
+		return
+	end
+	local char = lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not (hrp and hrp:IsA("BasePart")) then
+		return
+	end
+	local targetPos = base.Position + Vector3.new(0, 3, 0)
+	if forceTrainSnap or (hrp.Position - targetPos).Magnitude > 3.5 then
+		hrp.CFrame = base.CFrame * CFrame.new(0, 3, 0)
+		forceTrainSnap = false
+	end
+end
+
+-- Cached UI references for TossMeter to avoid GetDescendants() every tick
+local cachedMarker, cachedBand
+
+local function refreshMeterRefs()
+	local meter = pg:FindFirstChild("TossMeter")
+	if not meter then
+		cachedMarker, cachedBand = nil, nil
+		return nil
+	end
+	if cachedMarker and cachedMarker.Parent and cachedMarker:IsDescendantOf(meter) then
+		if cachedBand and not (cachedBand.Parent and cachedBand:IsDescendantOf(meter)) then
+			cachedBand = nil
+		end
+		return meter
+	end
+
+	cachedMarker, cachedBand = nil, nil
+	for _, d in ipairs(meter:GetDescendants()) do
+		if d.Name == "Marker" and d:IsA("GuiObject") then
+			cachedMarker = d
+		elseif d.Name == "PerfectBand" and d:IsA("GuiObject") then
+			cachedBand = d
+		end
+	end
+	return meter
+end
+
+local function getMeterState()
+	local meter = refreshMeterRefs()
+	if not meter or not cachedMarker then
+		return nil
+	end
+	return {
+		y = cachedMarker.Position.Y.Scale,
+		bandBot = cachedBand and (cachedBand.Position.Y.Scale + cachedBand.Size.Y.Scale) or Config.DefaultBandBottom,
+	}
+end
+
+local function canStartToss()
+	if type(TossMod.canStart) == "function" then
+		local ok, res = pcall(TossMod.canStart)
+		return ok and res == true
+	end
+	return lp:GetAttribute("Tossing") ~= true and lp:GetAttribute("TossReady") == true
+end
+
+local lastBegin = 0
+local lastStop = 0
+local lastCollect = 0
+
+-- Auto Collect loop
+task.spawn(function()
+	while true do
+		if Config.AutoFarm and actRemote and actRemote:IsA("RemoteEvent") then
+			local now = os.clock()
+			if (now - lastCollect) >= Config.CollectInterval then
+				pcall(function()
+					actRemote:FireServer("collectAll")
+				end)
+				lastCollect = now
+			end
+		end
+		task.wait(0.35)
+	end
+end)
+
+-- Auto Presents loop
+task.spawn(function()
+	while true do
+		if Config.AutoFarm then
+			claimActivePresents()
+		end
+		task.wait(Config.PresentScanInterval)
+	end
+end)
+
+-- Auto Train loop (strictly driven by Config.AutoTrain)
+task.spawn(function()
+	while true do
+		if Config.AutoTrain then
+			stepAutoTrain()
+		end
+		task.wait(Config.TrainInterval)
+	end
+end)
+
+-- Auto Equip Best fallback/rebind check (strictly driven by Config.AutoEquipBest)
+task.spawn(function()
+	while true do
+		if Config.AutoEquipBest then
+			if #petWatchConnections == 0 then
+				bindPetInventoryWatchers()
+			end
+			if (os.clock() - lastEquipBest) >= Config.EquipBestFallbackInterval then
+				requestEquipBest(true)
+			end
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- Main AutoFarm (Auto Toss + Auto Perfect) loop
+task.spawn(function()
+	while true do
+		if Config.AutoFarm then
+			local now = os.clock()
+			local meterOpen = isMeterOpen()
+
+			if meterOpen and (now - lastStop) >= Config.PerfectCooldown then
+				local state = getMeterState()
+				if state and state.y >= 0 and state.y <= 1.05 then
+					local targetY = math.clamp(state.bandBot - Config.TargetOffset, Config.MinTarget, Config.MaxTarget)
+					if state.y <= targetY and type(MeterMod.stopNow) == "function" then
+						pcall(MeterMod.stopNow)
+						lastStop = now
+						lastBegin = now
+					end
+				end
+			elseif not meterOpen and (now - lastBegin) >= Config.TossCooldown then
+				if Config.AutoTrain and lp:GetAttribute("Benching") == true then
+					pauseTrainUntil = now + Config.TossPauseWindow
+					stepOffCurlBase(getOwnedCurlBase(false))
+					task.wait(0.25)
+				end
+				if canStartToss() and type(TossMod.begin) == "function" then
+					pcall(TossMod.begin)
+					lastBegin = now
+				end
+			end
+		end
+
+		task.wait(Config.MainLoopInterval)
+	end
+end)
+
+-- WindUI Setup
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+
+local Window = WindUI:CreateWindow({
+	Title = "Throw an Egg Into Space",
+	Icon = "sparkles",
+	Author = "famr",
+	Folder = "ThrowEggAutoFarm",
+})
+
+local FarmTab = Window:Tab({
+	Title = "famr",
+	Icon = "flame",
+})
+
+local AnimalsTab = Window:Tab({
+	Title = "animals",
+	Icon = "paw-print",
+})
+
+local uiReady = false
+
+FarmTab:Toggle({
+	Title = "autofarm",
+	Desc = "Auto Toss, Auto Perfect, Auto Collect & Auto Presents",
+	Value = false,
+	Callback = function(state)
+		Config.AutoFarm = (state == true)
+	end,
+})
+
+FarmTab:Toggle({
+	Title = "auto train",
+	Desc = "Trains on Curl.Base + fires 2X Lift button",
+	Value = false,
+	Callback = function(state)
+		local nextVal = (state == true)
+		if not uiReady then
+			Config.AutoTrain = nextVal
+			return
+		end
+		Config.AutoTrain = nextVal
+		if Config.AutoTrain then
+			pauseTrainUntil = 0
+			forceTrainSnap = true
+			task.defer(stepAutoTrain)
+		end
+	end,
+})
+
+AnimalsTab:Toggle({
+	Title = "auto equip best",
+	Desc = "Equips best when pets are gained or sold",
+	Value = false,
+	Callback = function(state)
+		local nextVal = (state == true)
+		if not uiReady then
+			Config.AutoEquipBest = nextVal
+			return
+		end
+		Config.AutoEquipBest = nextVal
+		if Config.AutoEquipBest then
+			bindPetInventoryWatchers()
+			task.defer(function()
+				requestEquipBest(true)
+			end)
+		else
+			equipBestQueued = false
+		end
+	end,
+})
+
+uiReady = true
+FarmTab:Select()
