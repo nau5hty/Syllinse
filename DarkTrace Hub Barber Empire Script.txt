@@ -1,0 +1,419 @@
+-- DarkTrace hub | Barber Empire (Auto Customer + Auto Perfect Cut [Difficulty + autoPerfect + Done/finish] + Auto Post + Auto Build) in WindUI
+if getgenv().DarkTraceHubRunning then
+	getgenv().DarkTraceHubRunning = false
+	task.wait(0.12)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local lp = Players.LocalPlayer
+local pg = lp:WaitForChild("PlayerGui")
+
+local hairLab = ReplicatedStorage:WaitForChild("HairLab")
+local hlClient = hairLab:WaitForChild("Client")
+local remotes = hairLab:WaitForChild("Remotes")
+local buildRemote = remotes:FindFirstChild("Build")
+local CutStation = require(hlClient:WaitForChild("CutStation"))
+
+local Config = getgenv().DarkTraceConfig or {
+	AutoCustomer = false,
+	AutoPerfectCut = false,
+	AutoPost = false,
+	AutoBuild = false,
+	DifficultyCooldown = 0.35,
+	CustomerScanInterval = 0.45,
+	CutLoopInterval = 0.25,
+	PostScanInterval = 0.55,
+	BuildScanInterval = 0.90,
+	AfterPerfectDelay = 0.50,
+	AfterFinishCooldown = 0.80,
+}
+Config.AutoProduct = nil
+Config.AutoChooseDifficulty = nil
+getgenv().DarkTraceConfig = Config
+getgenv().DarkTraceHubRunning = true
+
+local function fireGuiButton(btn)
+	if not (typeof(btn) == "Instance" and btn:IsA("GuiButton")) then
+		return false
+	end
+	local firedAny = false
+	if type(getconnections) == "function" then
+		for _, evName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+			local okEv, sig = pcall(function()
+				return btn[evName]
+			end)
+			if okEv and sig then
+				local okC, conns = pcall(getconnections, sig)
+				if okC and type(conns) == "table" then
+					for _, conn in ipairs(conns) do
+						if conn.Enabled ~= false and type(conn.Function) == "function" then
+							local okCall, errCall = pcall(conn.Function)
+							if okCall then
+								firedAny = true
+							else
+								warn("[DarkTraceHub] Button conn error:", errCall)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	if not firedAny then
+		if type(firesignal) == "function" then
+			pcall(firesignal, btn.MouseButton1Down)
+			pcall(firesignal, btn.Activated)
+		end
+		pcall(function()
+			btn:Activate()
+		end)
+	end
+	return true
+end
+
+local function isCuttingActive()
+	local cutHud = pg:FindFirstChild("CutHUD")
+	if cutHud and cutHud.Enabled then
+		return true
+	end
+	if type(CutStation.isActive) == "function" then
+		local ok, res = pcall(CutStation.isActive)
+		if ok and res == true then
+			return true
+		end
+	end
+	return false
+end
+
+local function isDifficultyPromptActive()
+	local choiceHud = pg:FindFirstChild("CutChoiceHUD")
+	if not (choiceHud and choiceHud.Enabled) then
+		return false
+	end
+	local cutChoice = choiceHud:FindFirstChild("CutChoice")
+	return cutChoice ~= nil and cutChoice.Visible == true
+end
+
+local function getDoneButton()
+	local cutHud = pg:FindFirstChild("CutHUD")
+	local orderCard = cutHud and cutHud:FindFirstChild("OrderCard")
+	local footer = orderCard and orderCard:FindFirstChild("Footer")
+	local body = footer and footer:FindFirstChild("Body")
+	local done = body and body:FindFirstChild("Done")
+	local face = done and done:FindFirstChild("Face")
+	if face and face:IsA("GuiButton") then
+		return face
+	end
+	return nil
+end
+
+local lastDifficultyClick = 0
+local function triggerDifficultyChoice()
+	if not isDifficultyPromptActive() then
+		return false
+	end
+	local now = os.clock()
+	if (now - lastDifficultyClick) < (Config.DifficultyCooldown or 0.35) then
+		return false
+	end
+
+	local choiceHud = pg:FindFirstChild("CutChoiceHUD")
+	local cutChoice = choiceHud and choiceHud:FindFirstChild("CutChoice")
+	local body = cutChoice and cutChoice:FindFirstChild("Body")
+	local choices = body and body:FindFirstChild("Choices")
+	if not choices then
+		return false
+	end
+
+	for _, choiceName in ipairs({ "Choice3", "Choice2", "Choice1" }) do
+		local card = choices:FindFirstChild(choiceName)
+		local choose = card and card:FindFirstChild("Choose")
+		local face = choose and choose:FindFirstChild("Face")
+		if face and face:IsA("GuiButton") and face.Visible and face.Active then
+			fireGuiButton(face)
+			lastDifficultyClick = now
+			return true
+		end
+	end
+	return false
+end
+
+local function getPostButton()
+	local clipHud = pg:FindFirstChild("ClipTokHUD")
+	if not clipHud then
+		return nil
+	end
+	for _, d in ipairs(clipHud:GetDescendants()) do
+		if d:IsA("GuiButton") and d.Visible and d.Active then
+			local txt = (d:IsA("TextButton") and d.Text or ""):lower()
+			local lbl = d:FindFirstChildWhichIsA("TextLabel", true)
+			local subTxt = (lbl and lbl.Text or ""):lower()
+			local combined = txt .. " " .. subTxt
+			local isRobux = combined:find("r%$") or combined:find("2x") or d.Name:lower():find("double")
+			local isSkip = combined:find("discard") or combined:find("posting") or combined:find("posted")
+			if not isRobux and not isSkip and (combined:find("post") or combined:find("upload") or combined:find("share")) then
+				return d
+			end
+		end
+	end
+	return nil
+end
+
+local function getPieceBuyBtn(piece)
+	for _, ch in ipairs(piece:GetChildren()) do
+		if ch.Name == "Frame" and ch:IsA("GuiObject") then
+			local face = ch:FindFirstChild("Face")
+			if face and face:IsA("GuiButton") then
+				return face
+			end
+		end
+	end
+	return nil
+end
+
+local function isPieceBlocked(piece)
+	for _, d in ipairs(piece:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Visible then
+			local t = d.Text:upper()
+			if t == "BUILT" or t == "LOCKED" then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function triggerBuildStep()
+	local didWork = false
+
+	if buildRemote and buildRemote:IsA("RemoteFunction") then
+		local ok, res = pcall(function()
+			return buildRemote:InvokeServer("piece")
+		end)
+		if ok and res == true then
+			didWork = true
+		end
+	end
+
+	local buildHud = pg:FindFirstChild("BuildHUD")
+	local scroll = buildHud
+		and buildHud:FindFirstChild("BuildPanel")
+		and buildHud.BuildPanel:FindFirstChild("Body")
+		and buildHud.BuildPanel.Body:FindFirstChild("ScrollingFrame")
+
+	if scroll then
+		for i = 1, 30 do
+			local piece = scroll:FindFirstChild("Piece" .. i)
+			if not piece then
+				break
+			end
+			if not isPieceBlocked(piece) then
+				local btn = getPieceBuyBtn(piece)
+				if btn and btn.Visible and btn.Active then
+					fireGuiButton(btn)
+					didWork = true
+					break
+				end
+			end
+		end
+	end
+
+	return didWork
+end
+
+local function triggerNextCustomerPrompt()
+	local char = lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return false
+	end
+
+	local bestPrompt
+	local bestDist = math.huge
+
+	for _, root in ipairs({ workspace:FindFirstChild("HairLabLocal"), workspace:FindFirstChild("Customers"), workspace }) do
+		if root then
+			for _, desc in ipairs(root:GetDescendants()) do
+				if desc:IsA("ProximityPrompt") and desc.Enabled then
+					local act = (desc.ActionText or ""):lower()
+					local obj = (desc.ObjectText or ""):lower()
+					local combined = act .. " " .. obj
+					if combined:find("cut") or combined:find("seat") or combined:find("serve") or combined:find("customer") or combined:find("chair") or combined:find("hair") or act == "" then
+						local parent = desc.Parent
+						local pos = parent and (parent:IsA("BasePart") and parent.Position or (parent:IsA("Model") and parent:GetPivot().Position))
+						if pos then
+							local dist = (hrp.Position - pos).Magnitude
+							if dist <= 85 and dist < bestDist then
+								bestDist = dist
+								bestPrompt = desc
+							end
+						end
+					end
+				end
+			end
+			if bestPrompt then
+				break
+			end
+		end
+	end
+
+	if bestPrompt then
+		if type(fireproximityprompt) == "function" then
+			pcall(fireproximityprompt, bestPrompt)
+			return true
+		end
+	end
+	return false
+end
+
+local lastFinishAt = 0
+local busyCutting = false
+
+local function executeAutoPerfectCutCycle()
+	if busyCutting or not Config.AutoPerfectCut then
+		return
+	end
+	busyCutting = true
+
+	local okCycle, errCycle = pcall(function()
+		if isDifficultyPromptActive() then
+			triggerDifficultyChoice()
+			task.wait(0.15)
+		end
+
+		if Config.AutoPerfectCut and isCuttingActive() then
+			if type(CutStation.autoPerfect) == "function" then
+				local okP, errP = pcall(CutStation.autoPerfect)
+				if not okP then
+					warn("[AutoPerfectCut] autoPerfect error:", errP)
+				end
+			end
+
+			task.wait(Config.AfterPerfectDelay or 0.50)
+
+			if Config.AutoPerfectCut and isCuttingActive() and (os.clock() - lastFinishAt) >= (Config.AfterFinishCooldown or 0.80) then
+				local doneBtn = getDoneButton()
+				if doneBtn then
+					fireGuiButton(doneBtn)
+				end
+				if type(CutStation.finish) == "function" then
+					local okF, errF = pcall(CutStation.finish)
+					if not okF then
+						warn("[AutoPerfectCut] finish error:", errF)
+					end
+				end
+				lastFinishAt = os.clock()
+			end
+		end
+	end)
+
+	if not okCycle then
+		warn("[AutoPerfectCut] Cycle error:", errCycle)
+	end
+
+	busyCutting = false
+end
+
+local lastPost = 0
+local lastBuild = 0
+
+task.spawn(function()
+	while getgenv().DarkTraceHubRunning do
+		if Config.AutoPerfectCut and (isDifficultyPromptActive() or isCuttingActive()) then
+			executeAutoPerfectCutCycle()
+		end
+		task.wait(Config.CutLoopInterval)
+	end
+end)
+
+task.spawn(function()
+	while getgenv().DarkTraceHubRunning do
+		if Config.AutoCustomer and not isCuttingActive() and not isDifficultyPromptActive() then
+			pcall(triggerNextCustomerPrompt)
+		end
+		task.wait(Config.CustomerScanInterval)
+	end
+end)
+
+task.spawn(function()
+	while getgenv().DarkTraceHubRunning do
+		if Config.AutoPost then
+			local now = os.clock()
+			if (now - lastPost) >= Config.PostScanInterval then
+				local postBtn = getPostButton()
+				if postBtn then
+					fireGuiButton(postBtn)
+					lastPost = now
+				end
+			end
+		end
+		task.wait(Config.PostScanInterval)
+	end
+end)
+
+task.spawn(function()
+	while getgenv().DarkTraceHubRunning do
+		if Config.AutoBuild and not isCuttingActive() and not isDifficultyPromptActive() then
+			local now = os.clock()
+			if (now - lastBuild) >= Config.BuildScanInterval then
+				if triggerBuildStep() then
+					lastBuild = now
+				end
+			end
+		end
+		task.wait(Config.BuildScanInterval)
+	end
+end)
+
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+
+local Window = WindUI:CreateWindow({
+	Title = "DarkTrace hub",
+	Icon = "scissors",
+	Author = "DarkTrace hub",
+	Folder = "DarkTraceBarber",
+})
+
+local MainTab = Window:Tab({
+	Title = "auto cut",
+	Icon = "sparkles",
+})
+
+MainTab:Toggle({
+	Title = "auto customer",
+	Desc = "Automatically selects/seats waiting customers",
+	Value = Config.AutoCustomer,
+	Callback = function(state)
+		Config.AutoCustomer = (state == true)
+	end,
+})
+
+MainTab:Toggle({
+	Title = "auto perfect cut",
+	Desc = "Picks difficulty, runs CutStation.autoPerfect, clicks Done & finishes",
+	Value = Config.AutoPerfectCut,
+	Callback = function(state)
+		Config.AutoPerfectCut = (state == true)
+	end,
+})
+
+MainTab:Toggle({
+	Title = "auto post",
+	Desc = "Automatically posts clips in ClipTokHUD",
+	Value = Config.AutoPost,
+	Callback = function(state)
+		Config.AutoPost = (state == true)
+	end,
+})
+
+MainTab:Toggle({
+	Title = "auto build",
+	Desc = "Invokes Build remote and buys available shop pieces",
+	Value = Config.AutoBuild,
+	Callback = function(state)
+		Config.AutoBuild = (state == true)
+	end,
+})
+
+MainTab:Select()
