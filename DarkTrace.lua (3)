@@ -1,0 +1,907 @@
+-- DarkTrace Hub V1.17 (Minimalist Matte Black - Back ATK Hit-and-Step + Bots)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+
+local CARD_BG = Color3.fromRGB(10, 10, 10)
+local BTN_BG = Color3.fromRGB(18, 18, 18)
+local ACTIVE_BG = Color3.fromRGB(32, 32, 32)
+local BORDER = Color3.fromRGB(45, 45, 45)
+local ACTIVE_BORDER = Color3.fromRGB(170, 170, 170)
+local WHITE = Color3.fromRGB(255, 255, 255)
+local MUTED = Color3.fromRGB(165, 165, 165)
+
+local autoAtkNormal = false
+local autoAtkBack = false
+local autoBlock = false
+local sprintPunch = false
+local autoThrow = false
+local closed = false
+
+-- Max stable cadence (Heartbeat + no flood)
+local atkDelay = 0.035
+local m1Burst = 1
+local sprintPunchDelay = 0.09
+local runSyncInterval = 0.22
+local sidePlayerRadius = 30
+local sideMinDot = 0.14
+local sideCloseFallbackDist = 30
+
+-- Back ATK + short post-hit step-back
+local behindDist = 5
+local backMinDist = 4.5
+local backMaxDist = 13
+local backStepDist = 3.2 -- extra distance taken right after an attack
+local backStepDuration = 0.14 -- how long the short step-back lasts before re-engaging
+
+local maxLockDist = 180
+local lockMaxDist = 260
+local styleApplied = false
+local blockSyncInterval = 0.30
+local parryWindow = 0.25
+local counterWindow = 0.26
+local threatRadius = 65
+
+local throwCooldown = 0.95
+local liftWait = 0.14
+local buildingScanTTL = 8.0
+local buildingChunkSize = 350
+local maxCachedBuildings = 450
+
+local isRunningRemote = false
+local lastRunSync = 0
+local isBlockingRemote = false
+local blockLockedForAtk = false
+local lastBlockSync = 0
+local lastTargetCheck = 0
+local cachedTarget = nil
+local lockedTargetModel = nil
+local cachedSpacingModel = nil
+local cachedSpacingValue = 0
+local lastSpacingCheck = 0
+local stepBackUntil = 0
+local m1Index = 1
+local sprintIndex = 1
+
+local cachedBuildings = {}
+local lastBuildingScan = 0
+local scanningBuildings = false
+local throwingNow = false
+
+local MOVES = {
+	"HaymakerL",
+	"HaymakerSmoothR2",
+}
+
+local BOT_FOLDER_NAMES = {
+	"Titans",
+	"Enemies",
+	"NPCs",
+	"Bosses",
+	"Bots",
+	"Mobs",
+}
+
+local function getGuiParent()
+	if gethui then
+		local ok, h = pcall(gethui)
+		if ok and h then return h end
+	end
+	if pcall(function() return CoreGui:GetChildren() end) then
+		return CoreGui
+	end
+	return player:WaitForChild("PlayerGui")
+end
+
+local function styleBtn(btn)
+	btn.BackgroundColor3 = BTN_BG
+	btn.BorderSizePixel = 0
+	btn.TextColor3 = WHITE
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.AutoButtonColor = false
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+	local s = Instance.new("UIStroke", btn)
+	s.Color = BORDER
+	s.Thickness = 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	return s
+end
+
+local function setToggle(btn, state, onText, offText)
+	btn.Text = state and onText or offText
+	btn.BackgroundColor3 = state and ACTIVE_BG or BTN_BG
+	local s = btn:FindFirstChildOfClass("UIStroke")
+	if s then
+		s.Color = state and ACTIVE_BORDER or BORDER
+	end
+end
+
+local function getActionRemote()
+	local titanCombat = ReplicatedStorage:FindFirstChild("TitanCombat")
+	local remotes = titanCombat and titanCombat:FindFirstChild("Remotes")
+	return remotes and remotes:FindFirstChild("ActionRequest")
+end
+
+local function sendAction(a, b)
+	local ev = getActionRemote()
+	if ev and ev:IsA("RemoteEvent") then
+		pcall(function()
+			if b ~= nil then
+				ev:FireServer(a, b)
+			else
+				ev:FireServer(a)
+			end
+		end)
+	end
+end
+
+local function ensurePunchStyle()
+	if styleApplied then return end
+	styleApplied = true
+	sendAction("PunchStyle", "HaymakerSmoothR2")
+end
+
+local function setRunState(active, forceSync)
+	local now = os.clock()
+	if active then
+		if not isRunningRemote or forceSync or (now - lastRunSync) >= runSyncInterval then
+			isRunningRemote = true
+			lastRunSync = now
+			sendAction("RunStart", nil)
+		end
+	else
+		if isRunningRemote or forceSync then
+			isRunningRemote = false
+			sendAction("RunEnd", nil)
+		end
+	end
+end
+
+local function setBlockState(active, forceSync)
+	local now = os.clock()
+	if active then
+		if isRunningRemote then
+			setRunState(false, false)
+		end
+		if not isBlockingRemote or forceSync or (now - lastBlockSync) >= blockSyncInterval then
+			isBlockingRemote = true
+			lastBlockSync = now
+			sendAction("BlockStart", nil)
+		end
+	else
+		if isBlockingRemote or forceSync then
+			isBlockingRemote = false
+			sendAction("BlockEnd", nil)
+		end
+	end
+end
+
+local function getRoot()
+	local char = player.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function isValidTargetModel(model)
+	if not model or not model:IsA("Model") or model == player.Character then
+		return false
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then
+		return false
+	end
+	local hrp = model:FindFirstChild("HumanoidRootPart")
+		or model:FindFirstChild("Torso")
+		or model:FindFirstChild("UpperTorso")
+		or model.PrimaryPart
+	if not hrp or not hrp:IsA("BasePart") then
+		return false
+	end
+	return true, hrp
+end
+
+local function isTargetStillValid(model, maxDist)
+	local ok, hrp = isValidTargetModel(model)
+	if not ok or not model.Parent then return false, nil end
+	local root = getRoot()
+	if not root then return false, nil end
+	if maxDist and (hrp.Position - root.Position).Magnitude > maxDist then
+		return false, nil
+	end
+	return true, hrp
+end
+
+local function getLockedTargetHrp(maxDist)
+	if lockedTargetModel then
+		local ok, hrp = isTargetStillValid(lockedTargetModel, maxDist or lockMaxDist)
+		if ok then
+			return hrp
+		end
+		lockedTargetModel = nil
+	end
+	return nil
+end
+
+local function findNearestPlayerHrp()
+	local locked = getLockedTargetHrp(lockMaxDist)
+	if locked then return locked end
+
+	local root = getRoot()
+	if not root then return nil end
+	local origin = root.Position
+	local bestHrp = nil
+	local bestModel = nil
+	local bestDist = math.huge
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and plr.Character then
+			local ok, hrp = isValidTargetModel(plr.Character)
+			if ok then
+				local d = (hrp.Position - origin).Magnitude
+				if d < bestDist then
+					bestDist = d
+					bestHrp = hrp
+					bestModel = plr.Character
+				end
+			end
+		end
+	end
+
+	if bestModel then
+		lockedTargetModel = bestModel
+	end
+	return bestHrp
+end
+
+local function findNearestTarget(maxDist, ignoreLock)
+	if not ignoreLock then
+		local locked = getLockedTargetHrp(lockMaxDist)
+		if locked then
+			cachedTarget = { hrp = locked, model = lockedTargetModel }
+			return locked
+		end
+	end
+
+	local now = os.clock()
+	if not ignoreLock and cachedTarget and cachedTarget.model and (now - lastTargetCheck) < 0.10 then
+		local ok, hrp = isTargetStillValid(cachedTarget.model, maxDist)
+		if ok then
+			lockedTargetModel = cachedTarget.model
+			return hrp
+		end
+	end
+	lastTargetCheck = now
+
+	local root = getRoot()
+	if not root then
+		cachedTarget = nil
+		return nil
+	end
+
+	local origin = root.Position
+	local bestHrp = nil
+	local bestModel = nil
+	local bestDist = maxDist
+
+	local function consider(model)
+		local ok, hrp = isValidTargetModel(model)
+		if ok then
+			local d = (hrp.Position - origin).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestHrp = hrp
+				bestModel = model
+			end
+		end
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and plr.Character then
+			consider(plr.Character)
+		end
+	end
+
+	for _, folderName in ipairs(BOT_FOLDER_NAMES) do
+		local folder = Workspace:FindFirstChild(folderName)
+		if folder then
+			for _, model in ipairs(folder:GetDescendants()) do
+				if model:IsA("Model") then
+					consider(model)
+				end
+			end
+		end
+	end
+
+	if not bestModel then
+		for _, child in ipairs(Workspace:GetChildren()) do
+			if child:IsA("Model") and child ~= player.Character then
+				consider(child)
+			end
+		end
+	end
+
+	if bestModel then
+		lockedTargetModel = bestModel
+		cachedTarget = { hrp = bestHrp, model = bestModel, dist = bestDist }
+	else
+		cachedTarget = nil
+	end
+	return bestHrp
+end
+
+local function getBuildingsFolder()
+	local city = Workspace:FindFirstChild("City")
+	if city then
+		local b = city:FindFirstChild("Buildings")
+		if b then return b end
+	end
+	return Workspace:FindFirstChild("Buildings")
+end
+
+local function getInstancePosition(inst)
+	if not inst or not inst.Parent then return nil end
+	if inst:IsA("BasePart") then
+		return inst.Position
+	end
+	if inst:IsA("Model") then
+		if inst.PrimaryPart then
+			return inst.PrimaryPart.Position
+		end
+		local ok, cf = pcall(function() return inst:GetPivot() end)
+		if ok and cf then
+			return cf.Position
+		end
+	end
+	return nil
+end
+
+local function scanBuildingsSliced(force)
+	if scanningBuildings then return end
+	local now = os.clock()
+	if not force and (now - lastBuildingScan) < buildingScanTTL and #cachedBuildings > 0 then
+		return
+	end
+
+	local folder = getBuildingsFolder()
+	if not folder then return end
+
+	scanningBuildings = true
+	lastBuildingScan = now
+
+	local nextList = {}
+	local children = folder:GetChildren()
+	for i = 1, #children do
+		if closed or #nextList >= maxCachedBuildings then break end
+		local child = children[i]
+		if child:IsA("Model") or child:IsA("BasePart") then
+			if getInstancePosition(child) then
+				nextList[#nextList + 1] = child
+			end
+		end
+		if i % buildingChunkSize == 0 then
+			task.wait()
+		end
+	end
+
+	if #nextList > 0 then
+		cachedBuildings = nextList
+	end
+	scanningBuildings = false
+end
+
+local function findNearestBuilding()
+	local root = getRoot()
+	if not root then return nil end
+	local origin = root.Position
+
+	local best = nil
+	local bestDist = math.huge
+
+	for i = #cachedBuildings, 1, -1 do
+		local b = cachedBuildings[i]
+		local pos = getInstancePosition(b)
+		if not pos then
+			table.remove(cachedBuildings, i)
+		else
+			local d = (pos - origin).Magnitude
+			if d < bestDist then
+				bestDist = d
+				best = b
+			end
+		end
+	end
+
+	if not best then
+		local folder = getBuildingsFolder()
+		if folder then
+			for _, child in ipairs(folder:GetChildren()) do
+				local pos = getInstancePosition(child)
+				if pos then
+					local d = (pos - origin).Magnitude
+					if d < bestDist then
+						bestDist = d
+						best = child
+					end
+				end
+			end
+		end
+	end
+
+	return best
+end
+
+local function throwNearestBuildingAtNearestPlayer()
+	if throwingNow then return false end
+	local targetModel = lockedTargetModel
+	local targetHrp = nil
+	if targetModel then
+		local ok, hrp = isTargetStillValid(targetModel, lockMaxDist)
+		if ok then
+			targetHrp = hrp
+		else
+			lockedTargetModel = nil
+		end
+	end
+	if not targetHrp then
+		targetHrp = findNearestPlayerHrp()
+	end
+	if not targetHrp then return false end
+
+	scanBuildingsSliced(false)
+	local building = findNearestBuilding()
+	if not building then return false end
+
+	throwingNow = true
+	if isRunningRemote then
+		setRunState(false, false)
+	end
+
+	sendAction("HeftLift", building)
+	task.wait(liftWait)
+
+	if targetHrp and targetHrp.Parent then
+		sendAction("HeftThrow", {
+			at = targetHrp.Position,
+			coarse = true,
+		})
+	end
+
+	throwingNow = false
+	return true
+end
+
+local function isBesideModel(origin, model)
+	local ok, hrp = isValidTargetModel(model)
+	if not ok then return false end
+
+	local offset = origin - hrp.Position
+	local flatOffset = Vector3.new(offset.X, 0, offset.Z)
+	local dist = flatOffset.Magnitude
+	if dist > 0.5 and dist <= sidePlayerRadius then
+		local dir = flatOffset.Unit
+		local right = hrp.CFrame.RightVector
+		local flatRight = Vector3.new(right.X, 0, right.Z)
+		if flatRight.Magnitude > 0.01 then
+			local sideDot = math.abs(dir:Dot(flatRight.Unit))
+			if sideDot >= sideMinDot then
+				return true
+			end
+		end
+		if dist <= sideCloseFallbackDist then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function isBesideAnyTarget()
+	local root = getRoot()
+	if not root then return false end
+	local origin = root.Position
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and plr.Character then
+			if isBesideModel(origin, plr.Character) then
+				return true
+			end
+		end
+	end
+
+	for _, folderName in ipairs(BOT_FOLDER_NAMES) do
+		local folder = Workspace:FindFirstChild(folderName)
+		if folder then
+			for _, model in ipairs(folder:GetDescendants()) do
+				if model:IsA("Model") and isBesideModel(origin, model) then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+local function getCachedSpacing(model)
+	local now = os.clock()
+	if cachedSpacingModel == model and (now - lastSpacingCheck) < 0.35 then
+		return cachedSpacingValue
+	end
+	lastSpacingCheck = now
+	cachedSpacingModel = model
+	local ok, size = pcall(function() return model:GetExtentsSize() end)
+	if ok and size then
+		cachedSpacingValue = math.clamp(math.max(size.X, size.Z) * 0.25, 0, 4)
+	else
+		cachedSpacingValue = 0
+	end
+	return cachedSpacingValue
+end
+
+local function stickBehindTarget(targetHrp)
+	local root = getRoot()
+	if not root or not targetHrp or not targetHrp.Parent then return end
+
+	local extraSpacing = getCachedSpacing(targetHrp.Parent)
+	local stepBonus = (os.clock() < stepBackUntil) and backStepDist or 0
+	local dist = math.clamp(behindDist + extraSpacing + stepBonus, backMinDist, backMaxDist)
+
+	local backPos = (targetHrp.CFrame * CFrame.new(0, 0, dist)).Position
+	local lookTarget = Vector3.new(targetHrp.Position.X, backPos.Y, targetHrp.Position.Z)
+
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	root.CFrame = CFrame.lookAt(backPos, lookTarget)
+end
+
+local function hasNearbyThreat()
+	local root = getRoot()
+	if not root then return false end
+	local hrp = findNearestTarget(threatRadius, true)
+	return hrp ~= nil and (hrp.Position - root.Position).Magnitude <= threatRadius
+end
+
+local function fireM1()
+	ensurePunchStyle()
+	local burst = math.clamp(m1Burst, 1, 2)
+	for _ = 1, burst do
+		local moveName = MOVES[((m1Index - 1) % #MOVES) + 1]
+		sendAction("M1", {
+			index = m1Index,
+			move = moveName,
+		})
+		m1Index += 1
+		if m1Index > 4 then
+			m1Index = 1
+		end
+	end
+	if autoAtkBack then
+		stepBackUntil = os.clock() + backStepDuration
+	end
+end
+
+local function fireSprintPunch()
+	ensurePunchStyle()
+	sendAction("RunStart", nil)
+	lastRunSync = os.clock()
+	isRunningRemote = true
+	sendAction("M1", {
+		index = sprintIndex,
+		move = "SprintPunch4L",
+	})
+	sprintIndex += 1
+	if sprintIndex > 4 then
+		sprintIndex = 1
+	end
+end
+
+task.spawn(function() scanBuildingsSliced(true) end)
+
+-- UI (minimalist, top-right, away from chat)
+local parentGui = getGuiParent()
+for _, old in ipairs(parentGui:GetChildren()) do
+	if string.find(old.Name, "DarkTraceHub", 1, true) or string.find(old.Name, "TitanCombatHub", 1, true) then
+		pcall(function() old:Destroy() end)
+	end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "DarkTraceHub_V1_17"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 100
+gui.IgnoreGuiInset = true
+gui.Parent = parentGui
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(204, 258)
+main.Position = UDim2.new(1, -218, 0, 64)
+main.BackgroundColor3 = CARD_BG
+main.Active = true
+main.Draggable = true
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 6)
+local mainStroke = Instance.new("UIStroke", main)
+mainStroke.Color = BORDER
+mainStroke.Thickness = 1
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -64, 0, 26)
+title.Position = UDim2.fromOffset(10, 2)
+title.BackgroundTransparency = 1
+title.Text = "DarkTrace V1.17"
+title.TextColor3 = WHITE
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Font = Enum.Font.GothamBold
+title.TextSize = 11
+title.Parent = main
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(22, 20)
+minBtn.Position = UDim2.new(1, -52, 0, 5)
+minBtn.Text = "-"
+minBtn.Parent = main
+styleBtn(minBtn)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(22, 20)
+closeBtn.Position = UDim2.new(1, -27, 0, 5)
+closeBtn.Text = "X"
+closeBtn.Parent = main
+styleBtn(closeBtn)
+
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, -16, 1, -34)
+body.Position = UDim2.fromOffset(8, 30)
+body.BackgroundTransparency = 1
+body.Parent = main
+
+local atkNormalBtn = Instance.new("TextButton")
+atkNormalBtn.Size = UDim2.new(1, 0, 0, 34)
+atkNormalBtn.Position = UDim2.fromOffset(0, 0)
+atkNormalBtn.Text = "NORMAL ATK: OFF"
+atkNormalBtn.Parent = body
+styleBtn(atkNormalBtn)
+
+local atkBackBtn = Instance.new("TextButton")
+atkBackBtn.Size = UDim2.new(1, 0, 0, 34)
+atkBackBtn.Position = UDim2.fromOffset(0, 40)
+atkBackBtn.Text = "BACK ATK: OFF"
+atkBackBtn.Parent = body
+styleBtn(atkBackBtn)
+
+local blkBtn = Instance.new("TextButton")
+blkBtn.Size = UDim2.new(1, 0, 0, 34)
+blkBtn.Position = UDim2.fromOffset(0, 80)
+blkBtn.Text = "AUTO BLOCK: OFF"
+blkBtn.Parent = body
+styleBtn(blkBtn)
+
+local sprintBtn = Instance.new("TextButton")
+sprintBtn.Size = UDim2.new(1, 0, 0, 34)
+sprintBtn.Position = UDim2.fromOffset(0, 120)
+sprintBtn.Text = "SPRINT PUNCH: OFF"
+sprintBtn.Parent = body
+styleBtn(sprintBtn)
+
+local throwBtn = Instance.new("TextButton")
+throwBtn.Size = UDim2.new(1, 0, 0, 34)
+throwBtn.Position = UDim2.fromOffset(0, 160)
+throwBtn.Text = "THROW BLD: OFF"
+throwBtn.Parent = body
+styleBtn(throwBtn)
+
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(1, 0, 0, 20)
+statusLbl.Position = UDim2.fromOffset(0, 198)
+statusLbl.BackgroundTransparency = 1
+statusLbl.Text = "IDLE"
+statusLbl.TextColor3 = MUTED
+statusLbl.Font = Enum.Font.Gotham
+statusLbl.TextSize = 10
+statusLbl.Parent = body
+
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	body.Visible = not minimized
+	minBtn.Text = minimized and "+" or "-"
+	main.Size = minimized and UDim2.fromOffset(204, 32) or UDim2.fromOffset(204, 258)
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+	closed = true
+	autoAtkNormal = false
+	autoAtkBack = false
+	autoBlock = false
+	sprintPunch = false
+	autoThrow = false
+	lockedTargetModel = nil
+	setRunState(false, false)
+	setBlockState(false, true)
+	gui:Destroy()
+end)
+
+atkNormalBtn.MouseButton1Click:Connect(function()
+	autoAtkNormal = not autoAtkNormal
+	if autoAtkNormal then
+		autoAtkBack = false
+		stepBackUntil = 0
+		setToggle(atkBackBtn, false, "BACK ATK: ON", "BACK ATK: OFF")
+		styleApplied = false
+		ensurePunchStyle()
+	end
+	setToggle(atkNormalBtn, autoAtkNormal, "NORMAL ATK: ON", "NORMAL ATK: OFF")
+end)
+
+atkBackBtn.MouseButton1Click:Connect(function()
+	autoAtkBack = not autoAtkBack
+	if autoAtkBack then
+		autoAtkNormal = false
+		lockedTargetModel = nil
+		cachedTarget = nil
+		stepBackUntil = 0
+		setToggle(atkNormalBtn, false, "NORMAL ATK: ON", "NORMAL ATK: OFF")
+		styleApplied = false
+		ensurePunchStyle()
+	else
+		lockedTargetModel = nil
+		cachedTarget = nil
+		stepBackUntil = 0
+	end
+	setToggle(atkBackBtn, autoAtkBack, "BACK ATK: ON", "BACK ATK: OFF")
+end)
+
+blkBtn.MouseButton1Click:Connect(function()
+	autoBlock = not autoBlock
+	if autoBlock then
+		setBlockState(true, true)
+	else
+		setBlockState(false, true)
+	end
+	setToggle(blkBtn, autoBlock, "AUTO BLOCK: ON", "AUTO BLOCK: OFF")
+end)
+
+sprintBtn.MouseButton1Click:Connect(function()
+	sprintPunch = not sprintPunch
+	if sprintPunch then
+		ensurePunchStyle()
+		setRunState(true, true)
+	else
+		setRunState(false, false)
+	end
+	setToggle(sprintBtn, sprintPunch, "SPRINT PUNCH: ON", "SPRINT PUNCH: OFF")
+end)
+
+throwBtn.MouseButton1Click:Connect(function()
+	autoThrow = not autoThrow
+	if autoThrow then
+		task.spawn(function() scanBuildingsSliced(false) end)
+	end
+	setToggle(throwBtn, autoThrow, "THROW BLD: ON", "THROW BLD: OFF")
+end)
+
+-- Auto Throw loop
+task.spawn(function()
+	while not closed do
+		if autoThrow and not blockLockedForAtk then
+			local ok = throwNearestBuildingAtNearestPlayer()
+			if statusLbl and statusLbl.Parent and not (autoAtkNormal or autoAtkBack) then
+				statusLbl.Text = ok and "HEFT THROW" or "NO BLD / PLR"
+			end
+			task.wait(throwCooldown)
+		else
+			task.wait(0.2)
+		end
+	end
+end)
+
+-- Heartbeat Auto Attack loop (avoids spawning extra threads per tick)
+local atkAcc = 0
+local lastStatus = ""
+local function setStatus(txt)
+	if lastStatus ~= txt and statusLbl and statusLbl.Parent then
+		lastStatus = txt
+		statusLbl.Text = txt
+	end
+end
+
+RunService.Heartbeat:Connect(function(dt)
+	if closed then return end
+	local anyAtk = autoAtkNormal or autoAtkBack
+	if not anyAtk or blockLockedForAtk or throwingNow then
+		atkAcc = 0
+		if not anyAtk and not autoBlock and not sprintPunch and not autoThrow then
+			setStatus("IDLE")
+		end
+		return
+	end
+
+	atkAcc += dt
+	if atkAcc < atkDelay then return end
+	atkAcc = 0
+
+	if autoAtkBack then
+		local targetHrp = findNearestTarget(maxLockDist, true)
+		if targetHrp then
+			stickBehindTarget(targetHrp)
+		end
+	end
+	fireM1()
+
+	if autoAtkBack then
+		if autoBlock then
+			setStatus("BACK / GUARD")
+		else
+			setStatus(os.clock() < stepBackUntil and "BACK STEP" or "BACK ATK")
+		end
+	else
+		setStatus(autoBlock and "NORMAL / GUARD" or "NORMAL ATK")
+	end
+end)
+
+-- Sprint Punch loop
+task.spawn(function()
+	while not closed do
+		if sprintPunch and not blockLockedForAtk and not throwingNow then
+			setRunState(true, false)
+			if isBesideAnyTarget() then
+				fireSprintPunch()
+				if not (autoAtkNormal or autoAtkBack) then
+					setStatus("SIDE HIT")
+				end
+			elseif not (autoAtkNormal or autoAtkBack) and not autoBlock then
+				setStatus("RUN WAIT")
+			end
+		else
+			setRunState(false, false)
+		end
+		task.wait(sprintPunchDelay)
+	end
+end)
+
+-- Auto Block loop
+task.spawn(function()
+	while not closed do
+		local anyAtk = autoAtkNormal or autoAtkBack
+		if autoBlock then
+			local threat = hasNearbyThreat()
+			if threat or not anyAtk then
+				blockLockedForAtk = true
+				setBlockState(true, true)
+				setStatus("BLOCKING")
+				task.wait(parryWindow)
+
+				if anyAtk and threat and autoBlock then
+					setBlockState(false, true)
+					blockLockedForAtk = false
+					task.wait(counterWindow)
+				end
+			else
+				blockLockedForAtk = false
+				setBlockState(false, false)
+				task.wait(0.12)
+			end
+		else
+			blockLockedForAtk = false
+			setBlockState(false, false)
+			task.wait(0.12)
+		end
+	end
+end)
+
+-- Reapply style and reset states on respawn
+player.CharacterAdded:Connect(function()
+	styleApplied = false
+	isRunningRemote = false
+	isBlockingRemote = false
+	blockLockedForAtk = false
+	throwingNow = false
+	lockedTargetModel = nil
+	cachedTarget = nil
+	cachedSpacingModel = nil
+	stepBackUntil = 0
+end)
